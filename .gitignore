@@ -1,0 +1,35 @@
+# Entornos y cachés de Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Credenciales y ajustes locales
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+.streamlit/config.local.toml
+credentials.*
+secrets.*
+*.pem
+*.key
+.aws/
+.codex/
+.agents/
+.idea/
+.vscode/
+
+# Archivos temporales y exportaciones
+*.tmp
+*.log
+*.bak
+*.swp
+~$*
+Thumbs.db
+.DS_Store
+*.csv
+!/data/leads_ficticios.csv
+!/data/gasto_por_canal.csv

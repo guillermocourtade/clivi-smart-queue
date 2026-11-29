@@ -1,0 +1,13 @@
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#0B6370"
+backgroundColor = "#F7F9FA"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#153540"
+borderColor = "#D8E2E5"
+dataframeHeaderBackgroundColor = "#EDF3F5"
+showWidgetBorder = true
+font = "sans serif"
