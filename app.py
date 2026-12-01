@@ -2,23 +2,26 @@
 
 from collections import Counter
 from datetime import datetime
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
+from gestiones import RESULTADOS_GESTION, crear_gestion, gestiones_jornada, solicitudes_con_gestiones
 from modelo import COLUMNAS_EXPERIMENTO, MEJORA_MINIMA_AP, VARIABLES, evaluar_modelo
 from preparacion_datos import leer_csv, limpiar_gasto, limpiar_solicitudes
 from priorizacion import (
     CONFIGURACION_INICIAL,
     ConfiguracionPrioridad,
+    fecha_evaluacion_inicial,
     generar_cola,
 )
 
 
-FECHA_INICIAL = datetime(2026, 11, 9, 9)
 CAPACIDAD_INICIAL = 25
+RAIZ = Path(__file__).resolve().parent
 ESTADOS_VISIBLES = {
     "sin_contactar": "Sin contactar",
     "en_seguimiento": "En seguimiento",
@@ -58,28 +61,46 @@ PESOS = {
     "peso_espera": "Tiempo de espera",
     "peso_canal": "Conversión histórica del canal",
 }
-CLAVE_CONFIG = "configuracion_prioridad"
+ARCHIVOS = (
+    ("Solicitudes", "leads_ficticios.csv", limpiar_solicitudes),
+    ("Gasto por canal (opcional)", "gasto_por_canal.csv", limpiar_gasto),
+)
 
 
-def cargar_archivo(etiqueta, nombre_local, limpiar):
-    archivo = st.file_uploader(etiqueta, type=["csv"], key=nombre_local)
-    if archivo is not None:
-        fuente = BytesIO(archivo.getvalue())
-    else:
-        muestra = Path(__file__).resolve().parent / "data" / nombre_local
-        fuente = muestra if muestra.is_file() else None
-    if fuente is None:
-        return None
-
+def cargar_datos(etiqueta, nombre, limpiar):
+    activo = st.session_state.get("archivos_activos", {}).get(nombre)
     try:
-        datos, _ = limpiar(leer_csv(fuente))
+        contenido = activo[1] if activo else (RAIZ / "data" / nombre).read_bytes()
+        datos, calidad = limpiar(leer_csv(BytesIO(contenido)))
     except (OSError, ValueError):
         st.error(f"{etiqueta}: revisa que el CSV esté en UTF-8 y tenga las columnas esperadas.")
-        return None
+        return None, None, None
+    return datos, calidad, sha256(contenido).hexdigest()
 
-    origen = "CSV cargado" if archivo is not None else "CSV local"
-    st.caption(f"{origen} · {len(datos):,} filas")
-    return datos
+
+def guardar_archivo(nombre, clave):
+    activos = st.session_state.setdefault("archivos_activos", {})
+    adjunto = st.session_state.get(clave)
+    if adjunto is None:
+        activos.pop(nombre, None)
+    else:
+        activos[nombre] = (adjunto.name, adjunto.getvalue())
+
+
+def restaurar_archivos():
+    st.session_state["archivos_activos"] = {}
+    st.session_state["vers_archivos"] = st.session_state.get("vers_archivos", 0) + 1
+
+
+def controles_archivos():
+    with st.expander("Archivos CSV"):
+        activos = st.session_state.get("archivos_activos", {})
+        for etiqueta, nombre, _ in ARCHIVOS:
+            clave = f"cargar_{nombre}_{st.session_state.get('vers_archivos', 0)}"
+            st.file_uploader(etiqueta, type=["csv"], key=clave, on_change=guardar_archivo, args=(nombre, clave))
+            st.caption(f"Archivo activo · {activos[nombre][0] if nombre in activos else nombre}")
+        if activos:
+            st.button("Volver a los CSV de ejemplo", on_click=restaurar_archivos)
 
 
 def filtrar_cola(cola):
@@ -179,35 +200,44 @@ def encabezado(fecha):
             st.title("CLIVI Smart Queue", anchor=False)
             st.markdown("Consulta a quién atender primero y prepara tu plan del día.")
         with evaluacion, st.container(key="fecha_panel"):
-            st.caption("Simulación histórica")
+            st.caption("Jornada de simulación")
             valor = f"{fecha:%d/%m/%Y · %H:%M}" if fecha is not None else "Sin seleccionar"
             st.markdown(f"**{valor}**")
 
 
 def restaurar_configuracion():
-    for campo in (*PESOS, "horas_criticas"):
-        st.session_state[campo] = getattr(CONFIGURACION_INICIAL, campo)
-    st.session_state[CLAVE_CONFIG] = CONFIGURACION_INICIAL
+    st.session_state["umbral_activo"] = CONFIGURACION_INICIAL.horas_criticas
+    st.session_state["control_umbral"] = CONFIGURACION_INICIAL.horas_criticas
 
 
 def configurar_prioridad():
-    if CLAVE_CONFIG not in st.session_state:
-        restaurar_configuracion()
-    with st.expander("Configuración avanzada"):
-        st.caption("Ajusta los puntos máximos de cada componente. Los tres pesos deben sumar 100.")
-        pesos = {
-            campo: st.number_input(etiqueta, min_value=0, max_value=100, value=None, step=1, key=campo)
-            for campo, etiqueta in PESOS.items()
-        }
+    horas_activas = st.session_state.get("umbral_activo", CONFIGURACION_INICIAL.horas_criticas)
+    st.session_state.setdefault("control_umbral", horas_activas)
+    with st.expander("Configuración del algoritmo"):
+        st.caption("50 puntos de estado · 50 de espera lineal · 0 de canal.")
         horas = st.number_input(
-            "Umbral crítico (horas)", min_value=0.25, value=None, step=0.25, key="horas_criticas"
+            "Umbral crítico (horas)", min_value=0.25, value=None, step=0.25, key="control_umbral",
+            help="A partir de este plazo la espera supera el objetivo de servicio. Las 24 h requieren validación operativa.",
         )
-        st.button("Restaurar valores originales", on_click=restaurar_configuracion)
-        if None in (*pesos.values(), horas) or sum(pesos.values()) != 100:
-            st.warning("Completa el umbral y ajusta los pesos para que sumen 100. Sigue activa la última configuración válida.")
-        else:
-            st.session_state[CLAVE_CONFIG] = ConfiguracionPrioridad(**pesos, horas_criticas=horas)
-    return st.session_state[CLAVE_CONFIG]
+        st.button("Restaurar umbral de 24 h", on_click=restaurar_configuracion)
+        st.session_state["umbral_activo"] = horas if horas is not None else horas_activas
+
+
+def configurar_jornada(automatica):
+    with st.expander("Simulación avanzada"):
+        activa = st.session_state.get("jornada_manual")
+        manual = st.checkbox("Elegir fecha y hora manualmente", value=activa is not None, key="sim_modo_manual")
+        if not manual:
+            st.session_state["jornada_manual"] = None
+            return
+        base = activa if activa is not None else automatica
+        if base is None:
+            st.info("Carga un CSV con fechas de registro válidas.")
+            return
+        dia = st.date_input("Fecha de simulación", value=base.date(), format="DD/MM/YYYY", key="sim_fecha")
+        hora = st.time_input("Hora de simulación", value=base.time(), step=60, key="sim_hora")
+        if dia is not None and hora is not None:
+            st.session_state["jornada_manual"] = pd.Timestamp(datetime.combine(dia, hora))
 
 
 def explicar_algoritmo(configuracion):
@@ -216,11 +246,11 @@ def explicar_algoritmo(configuracion):
     with st.expander("Cómo se calcula la prioridad"):
         st.markdown(f"""
 - **Estado de atención (hasta {estado} puntos).** Sin contactar suma {puntos_estados["sin_contactar"]:g}, en seguimiento suma {puntos_estados["en_seguimiento"]:g} y no contesta suma {puntos_estados["no_contesta"]:g}. Los casos sin respuesta se revisan en la cola secundaria.
-- **Tiempo de espera (hasta {espera} puntos).** Se mide desde el registro para las solicitudes sin contactar. Los tramos mantienen sus límites. Las ya atendidas reciben cero puntos provisionales porque falta la fecha del último seguimiento.
-- **Conversión histórica del canal (hasta {canal} puntos).** La tasa de cada canal se divide entre la mayor tasa al corte. El resultado se multiplica por {canal}.
-- **Prioridad obligatoria.** Las solicitudes sin contactar que superan {configuracion.horas_criticas:g} horas van primero por antigüedad. Las demás se ordenan por puntuación y, en empate, por fecha de registro.
+- **Tiempo de espera (hasta {espera} puntos).** Para primeras atenciones, se multiplica {espera} por la fracción del objetivo de {configuracion.horas_criticas:g} h ya transcurrida, con tope de {espera}. Los seguimientos aportan cero porque su última interacción histórica no tiene fecha.
+- **Conversión histórica del canal ({canal} puntos).** El canal queda fuera del orden operativo.
+- **Orden obligatorio.** Críticas, primeras atenciones y seguimientos, por fecha de alta dentro de cada bloque. El ID desempata altas iguales. Alcanzar 100 puntos no cambia el orden por antigüedad.
 
-La puntuación se basa en reglas. La fotografía histórica permite verificar el corte para eventos fechados. La fecha de cambio de resultado y la del último seguimiento siguen siendo desconocidas.
+50/50/0 es una configuración interpretable entre las que reproducen el mismo orden. El estudio no identifica un óptimo estadístico único. El umbral inicial de 24 horas requiere validación operativa.
 """)
 
 
@@ -284,14 +314,15 @@ def mostrar_detalle(cola, configuracion):
     for columna, (campo, etiqueta) in zip(st.columns(3), PESOS.items()):
         componente = campo.removeprefix("peso_")
         puntos = solicitud[f"puntos_{componente}"]
-        columna.metric(etiqueta, f"{puntos:.2f} / {getattr(configuracion, campo)}", border=True)
+        maximo = getattr(configuracion, campo)
+        columna.metric(etiqueta, f"{puntos:.2f} / {maximo}" if maximo else "0 puntos", border=True)
     espera = formato_espera(solicitud["espera_minutos"], completo=True)
     st.markdown(f"**Tiempo de espera** · {espera}")
     st.markdown(f"**Motivo** · {solicitud['motivo']}")
     if solicitud["nivel_prioridad"] == "Crítica":
         st.caption(f"Supera {configuracion.horas_criticas:g} h sin contactar. El bloque crítico se ordena por antigüedad.")
     else:
-        st.caption("Su cola se ordena por puntuación y, en caso de empate, por antigüedad.")
+        st.caption("Dentro de su bloque, las solicitudes se ordenan por fecha de alta e ID.")
     st.markdown(f"**Acción recomendada** · {solicitud['accion_recomendada']}")
     if solicitud["posible_duplicado"]:
         st.warning("Posible duplicado. Revisa las solicitudes relacionadas antes de contactar.")
@@ -451,38 +482,11 @@ def mostrar_evaluacion_modelo(solicitudes):
         )
 
 
-def main():
-    st.set_page_config(page_title="CLIVI Smart Queue", layout="wide", initial_sidebar_state="expanded")
-    with st.sidebar:
-        st.header("Planificación")
-        with st.expander("Archivos CSV"):
-            solicitudes = cargar_archivo("Solicitudes", "leads_ficticios.csv", limpiar_solicitudes)
-            cargar_archivo("Gasto por canal (opcional)", "gasto_por_canal.csv", limpiar_gasto)
-        configuracion = configurar_prioridad()
-        dia = st.date_input("Fecha", value=FECHA_INICIAL.date(), format="DD/MM/YYYY")
-        hora = st.time_input("Hora", value=FECHA_INICIAL.time(), step=60)
-        fecha = datetime.combine(dia, hora) if dia is not None and hora is not None else None
-        if solicitudes is not None and fecha is not None:
-            cola_base = generar_cola(solicitudes, fecha, configuracion)
-            st.subheader("Filtros")
-            cola = filtrar_cola(cola_base)
-        capacidad = st.number_input(
-            "Capacidad diaria", min_value=0, value=CAPACIDAD_INICIAL, step=1,
-            help="Cupos de trabajo de la cola principal, incluidos los casos que requieren revisión.",
-        )
-        if capacidad is None:
-            capacidad = CAPACIDAD_INICIAL
-
-    encabezado(fecha)
-    if fecha is None:
-        st.info("Selecciona una fecha y una hora de evaluación en la barra lateral.")
-        explicar_algoritmo(configuracion)
-        return
-    if solicitudes is None:
-        st.info("Carga el CSV de solicitudes en la barra lateral para generar la cola.")
-        explicar_algoritmo(configuracion)
-        return
-
+def mostrar_supervision(cola_base, asesores, capacidad, fecha, configuracion):
+    st.header("Planificación del equipo")
+    st.caption("Vista de demostración. La selección de vista no controla permisos.")
+    with st.expander("Filtrar solicitudes"):
+        cola = filtrar_cola(cola_base)
     principal = cola.loc[cola["cola"].eq("Principal")]
     secundaria = cola.loc[cola["cola"].eq("Secundaria")]
     plan = principal.head(capacidad)
@@ -493,8 +497,8 @@ def main():
         sin_asesor.metric("Sin asignar", int(cola["asesor"].eq("Sin asignar").sum()), border=True)
         duplicadas.metric("Posibles duplicados", int(cola["posible_duplicado"].sum()), border=True)
 
-    tab_principal, tab_secundaria, tab_detalle, tab_sin_asesor, tab_analisis, tab_modelo = st.tabs(
-        ["Cola principal", "Cola secundaria", "Detalle", "Sin asignar", "Análisis", "Evaluación del modelo"]
+    tab_principal, tab_secundaria, tab_detalle, tab_sin_asesor = st.tabs(
+        ["Plan diario", "Cola de revisión", "Detalle", "Distribución"]
     )
     with tab_principal:
         mostrar_plan(principal, plan, capacidad, fecha)
@@ -507,14 +511,207 @@ def main():
     with tab_detalle:
         mostrar_detalle(cola, configuracion)
     with tab_sin_asesor:
-        asesores = sorted(set(cola_base["asesor"].dropna()) - {"Sin asignar"})
         mostrar_sin_asignar(cola, plan, asesores)
-    with tab_analisis:
-        mostrar_analisis(principal)
+
+
+def formulario_gestion(solicitud, asesor, fecha, gestiones, origen):
+    identificador = solicitud["lead_id"]
+    with st.form(f"gestion_{origen}_{identificador}"):
+        accion = st.selectbox(
+            "Resultado de la gestión", list(RESULTADOS_GESTION), index=None,
+            placeholder="Selecciona un resultado",
+        )
+        validado = True
+        if solicitud["posible_duplicado"]:
+            validado = st.checkbox("Confirmo que revisé el posible duplicado")
+        guardar = st.form_submit_button("Registrar gestión", type="primary")
+        if guardar:
+            if not validado:
+                st.warning("Revisa el posible duplicado antes de registrar la gestión.")
+                return
+            try:
+                gestion = crear_gestion(identificador, asesor, accion, fecha, gestiones)
+            except ValueError as error:
+                st.warning(str(error))
+                return
+            gestiones.append(gestion)
+            st.session_state["gestion_confirmada"] = gestion
+            st.rerun()
+
+
+def mostrar_recomendacion(solicitud, asesor, fecha, gestiones, origen):
+    detalle, registro = st.columns([1.65, 1], gap="large")
+    with detalle:
+        st.subheader(f"Solicitud {solicitud['lead_id']}")
+        st.markdown(f"**{solicitud['accion_recomendada']}**")
+        st.write(solicitud["motivo"])
+        a, b, c = st.columns(3)
+        a.metric("Espera", formato_espera(solicitud["espera_minutos"]))
+        b.metric("Estado", ESTADOS_VISIBLES[solicitud["estado"]])
+        c.metric("Prioridad", solicitud["nivel_prioridad"])
+        if solicitud["asesor"] == "Sin asignar":
+            st.caption("Solicitud compartida. La gestión quedará a tu nombre en esta sesión.")
+    with registro:
+        formulario_gestion(solicitud, asesor, fecha, gestiones, origen)
+
+
+def mostrar_asesor(cola, asesores, ids_gestionables, fecha, gestiones):
+    st.header("Mi jornada")
+    if not asesores:
+        st.info("El CSV activo no contiene asesores para esta jornada. Consulta la cola en Supervisor.")
+        return
+    asesor = st.selectbox(
+        "¿Qué asesor eres?", asesores, index=None, placeholder="Selecciona tu nombre", key="asesor_jornada",
+    )
+    if asesor is None:
+        return
+
+    confirmacion = st.session_state.pop("gestion_confirmada", None)
+    if confirmacion and confirmacion.asesor == asesor:
+        st.success(f"Se registró «{confirmacion.accion}» para {confirmacion.lead_id}.")
+    disponibles = cola.loc[cola["asesor"].isin([asesor, "Sin asignar"])]
+    principal = disponibles.loc[disponibles["cola"].eq("Principal")]
+    secundaria = disponibles.loc[disponibles["cola"].eq("Secundaria")]
+    hechas = [g for g in gestiones_jornada(gestiones, fecha) if g.asesor == asesor]
+    with st.container(key="indicadores"):
+        asignadas, criticas, registradas = st.columns(3)
+        asignadas.metric("Asignadas pendientes", int(principal["asesor"].eq(asesor).sum()), border=True)
+        criticas.metric("Críticas disponibles", int(principal["nivel_prioridad"].eq("Crítica").sum()), border=True)
+        registradas.metric("Mis gestiones de la jornada", len(hechas), border=True)
+    st.caption("La lista incluye tu cartera y las solicitudes sin asignar de esta sesión.")
+
+    gestionables = principal.loc[principal["lead_id"].isin(ids_gestionables)]
+    if len(gestionables) != len(principal):
+        st.warning("Las solicitudes sin un ID único requieren revisión en Supervisor.")
+    if gestionables.empty:
+        st.info("No hay solicitudes listas para gestionar en tu cola principal.")
+    else:
+        st.markdown("**Siguiente acción**")
+        with st.container(border=True):
+            mostrar_recomendacion(gestionables.iloc[0], asesor, fecha, gestiones, "principal")
+        siguientes = gestionables.iloc[1:6]
+        if not siguientes.empty:
+            st.subheader("Después de esta solicitud")
+            mostrar_tabla(siguientes, 225)
+
+    with st.expander(f"Sin respuesta · {len(secundaria)} por revisar"):
+        revisar = secundaria.loc[secundaria["lead_id"].isin(ids_gestionables)]
+        if not revisar.empty:
+            elegido = st.selectbox(
+                "Solicitud para revisar", revisar["lead_id"].tolist(), index=None,
+                placeholder="Selecciona una solicitud", key="revision_asesor",
+            )
+            if elegido is not None:
+                fila = revisar.loc[revisar["lead_id"].eq(elegido)].iloc[0]
+                mostrar_recomendacion(fila, asesor, fecha, gestiones, "revision")
+        else:
+            st.caption("Sin solicitudes disponibles para revisión.")
+
+    if hechas:
+        with st.expander("Gestiones de esta jornada"):
+            st.dataframe(pd.DataFrame([
+                {"Solicitud": g.lead_id, "Resultado": g.accion,
+                 "Fecha simulada": g.fecha_operativa.strftime("%d/%m/%Y %H:%M"),
+                 "Registro UTC": g.registrada_utc.strftime("%d/%m/%Y %H:%M:%S")}
+                for g in reversed(hechas)
+            ]), hide_index=True, width="stretch")
+
+
+def mostrar_calidad(calidad_solicitudes, calidad_gasto):
+    for titulo, calidad in [("Solicitudes", calidad_solicitudes), ("Gasto por canal", calidad_gasto)]:
+        if calidad is None:
+            continue
+        st.subheader(titulo)
+        filas, columnas = calidad["dimensiones_origen"]
+        st.caption(f"{filas:,} filas · {columnas} columnas del CSV activo")
+        faltantes = pd.Series(calidad["faltantes_origen"], name="Valores faltantes")
+        st.dataframe(faltantes.rename_axis("Campo").reset_index(), hide_index=True, width="stretch")
+        with st.expander(f"Comprobaciones de {titulo.lower()}"):
+            st.json({k: v for k, v in calidad.items() if k not in ("faltantes_origen", "columnas", "dimensiones_origen")},
+                    expanded=False)
+
+
+def mostrar_metodologia(configuracion):
+    st.subheader("Calibración de prioridad")
+    st.write(
+        "Se evaluaron 5,151 ternas de pesos en 51,510 configuraciones. "
+        "El frente robusto agrupó 1,002 configuraciones equivalentes al orden por antigüedad."
+    )
+    explicar_algoritmo(configuracion)
+    for fichero, nombre in [
+        ("CALIBRACION_PRIORIDAD.md", "Descargar estudio de prioridad"),
+        ("CALIBRACION_PESOS.md", "Descargar estudio de pesos"),
+    ]:
+        st.download_button(nombre, (RAIZ / fichero).read_bytes(), fichero, mime="text/markdown", on_click="ignore")
+
+
+def mostrar_informes(cola, solicitudes, calidad, configuracion):
+    tab_graficas, tab_modelo, tab_calibracion, tab_calidad = st.tabs(
+        ["Gráficas de atención", "Evaluación del modelo", "Calibración", "Calidad de datos"]
+    )
+    with tab_graficas:
+        mostrar_analisis(cola.loc[cola["cola"].eq("Principal")])
     with tab_modelo:
         mostrar_evaluacion_modelo(solicitudes)
+    with tab_calibracion:
+        mostrar_metodologia(configuracion)
+    with tab_calidad:
+        mostrar_calidad(*calidad)
 
-    explicar_algoritmo(configuracion)
+
+def main():
+    st.set_page_config(page_title="CLIVI Smart Queue", layout="wide", initial_sidebar_state="expanded")
+    cabecera = st.container()
+    vista = st.radio("Vista de trabajo", ["Asesor", "Supervisor", "Análisis"], horizontal=True)
+    if vista == "Supervisor":
+        with st.sidebar:
+            st.header("Planificación")
+            controles_archivos()
+
+    solicitudes, calidad, clave_datos = cargar_datos(*ARCHIVOS[0])
+    automatica = None
+    if solicitudes is not None and solicitudes["fecha_registro"].notna().any():
+        automatica = fecha_evaluacion_inicial(solicitudes)
+    capacidad = st.session_state.get("capacidad_activa", CAPACIDAD_INICIAL)
+    if vista == "Supervisor":
+        with st.sidebar:
+            cupos = st.number_input(
+                "Capacidad diaria", min_value=0, value=capacidad, step=1, key="control_capacidad",
+                help="Cupos de la cola principal, incluidos los casos que requieren revisión.",
+            )
+            if cupos is not None:
+                capacidad = st.session_state["capacidad_activa"] = cupos
+            configurar_prioridad()
+            configurar_jornada(automatica)
+
+    fecha = st.session_state.get("jornada_manual") or automatica
+    configuracion = ConfiguracionPrioridad(
+        horas_criticas=st.session_state.get("umbral_activo", CONFIGURACION_INICIAL.horas_criticas),
+    )
+    with cabecera:
+        encabezado(fecha)
+    if solicitudes is None or fecha is None:
+        st.info("En Supervisor puedes cargar un CSV de solicitudes con fechas válidas.")
+        return
+
+    gestiones = st.session_state.setdefault("gestiones_por_csv", {}).setdefault(clave_datos, [])
+    operativas = solicitudes_con_gestiones(solicitudes, gestiones, fecha)
+    cola = generar_cola(operativas, fecha, configuracion)
+    hechas = {g.lead_id for g in gestiones_jornada(gestiones, fecha)}
+    cola = cola.loc[~cola["lead_id"].isin(hechas)].copy()
+    cola["posicion"] = cola.groupby("cola", sort=False).cumcount() + 1
+    asesores_del_corte = operativas.loc[operativas["fecha_registro"].le(fecha), "asesor"]
+    asesores = sorted(set(asesores_del_corte.dropna()) - {"Sin asignar"})
+
+    if vista == "Asesor":
+        ids = solicitudes["lead_id"]
+        ids_gestionables = ids.loc[ids.notna() & ~ids.duplicated(keep=False)]
+        mostrar_asesor(cola, asesores, ids_gestionables, fecha, gestiones)
+    elif vista == "Supervisor":
+        mostrar_supervision(cola, asesores, capacidad, fecha, configuracion)
+    else:
+        _, calidad_gasto, _ = cargar_datos(*ARCHIVOS[1])
+        mostrar_informes(cola, solicitudes, (calidad, calidad_gasto), configuracion)
 
 
 if __name__ == "__main__":

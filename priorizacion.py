@@ -23,8 +23,8 @@ PUNTAJE_MEDIO = 25
 @dataclass(frozen=True)
 class ConfiguracionPrioridad:
     peso_estado: int = max(PUNTOS_ESTADO.values())
-    peso_espera: int = PUNTOS_ESPERA_CRITICA
-    peso_canal: int = MAX_PUNTOS_CANAL
+    peso_espera: int = 50
+    peso_canal: int = 0
     horas_criticas: float = MINUTOS_CRITICOS / 60
 
     def __post_init__(self):
@@ -41,6 +41,7 @@ class ConfiguracionPrioridad:
 
 
 CONFIGURACION_INICIAL = ConfiguracionPrioridad()
+CONFIGURACION_HISTORICA = ConfiguracionPrioridad(50, PUNTOS_ESPERA_CRITICA, MAX_PUNTOS_CANAL)
 
 COLUMNAS_COLA = [
     "cola", "posicion", "lead_id", "canal", "asesor", "estado", "espera_minutos",
@@ -50,11 +51,13 @@ COLUMNAS_COLA = [
 
 
 def fecha_evaluacion_inicial(solicitudes: pd.DataFrame) -> pd.Timestamp:
-    """Devuelve las 09:00 del día siguiente al último registro válido."""
-    ultimo_registro = solicitudes["fecha_registro"].max()
-    if pd.isna(ultimo_registro):
+    """Devuelve las 09:00 del día siguiente al último evento fechado válido."""
+    registro = solicitudes["fecha_registro"]
+    contacto = solicitudes["primer_contacto"]
+    ultimo_evento = pd.concat([registro, contacto.where(contacto.ge(registro))]).max()
+    if pd.isna(ultimo_evento):
         raise ValueError("Se requiere al menos una fecha de registro válida o una fecha de evaluación.")
-    return ultimo_registro.normalize() + pd.Timedelta(days=1, hours=9)
+    return ultimo_evento.normalize() + pd.Timedelta(days=1, hours=9)
 
 
 def _puntos_por_canal(solicitudes, peso_canal):
@@ -66,27 +69,39 @@ def _puntos_por_canal(solicitudes, peso_canal):
     return tasas / mejor_tasa * peso_canal
 
 
-def _motivo(fila):
-    aporte_canal = f"+{fila.puntos_canal:.2f} por canal"
+def _motivo(fila, historico):
     if fila.estado == "sin_contactar":
         horas, minutos = divmod(int(fila.espera_minutos), 60)
         espera = f"{horas} h {minutos:02d} min de espera"
         detalle = f"Sin contactar · {espera}"
         if fila.nivel_prioridad == "Crítica":
             detalle = f"Espera crítica · {detalle}"
+        if not historico:
+            detalle += " · orden por antigüedad"
     else:
         estado = "En seguimiento" if fila.estado == "en_seguimiento" else "No contesta"
-        detalle = f"{estado} · falta fecha del último seguimiento"
+        detalle = f"{estado} · " + (
+            "falta fecha del último seguimiento" if historico else
+            "requiere revisión antes de otro intento" if fila.estado == "no_contesta" else
+            "después de las primeras atenciones · orden por fecha de alta"
+        )
     duplicado = " · posible duplicado" if fila.posible_duplicado else ""
-    return f"{detalle} · {aporte_canal}{duplicado}"
+    comercial = f" · +{fila.puntos_canal:.2f} por canal" if historico else ""
+    return f"{detalle}{comercial}{duplicado}"
 
 
 def generar_cola(
     solicitudes: pd.DataFrame,
     fecha_evaluacion: str | pd.Timestamp | None = None,
-    configuracion: ConfiguracionPrioridad = CONFIGURACION_INICIAL,
+    configuracion: ConfiguracionPrioridad | None = None,
+    *,
+    historico: bool = False,
 ) -> pd.DataFrame:
     """Recibe solicitudes preparadas y devuelve una tabla ordenada por cola."""
+    if configuracion is None:
+        configuracion = CONFIGURACION_HISTORICA if historico else CONFIGURACION_INICIAL
+    if not historico and configuracion.peso_canal != 0:
+        raise ValueError("El orden definitivo usa cero puntos por conversión de canal.")
     fecha = (
         fecha_evaluacion_inicial(solicitudes)
         if fecha_evaluacion is None
@@ -101,7 +116,6 @@ def generar_cola(
     contacto_en_plazo = primer_contacto.between(registradas["fecha_registro"], fecha)
     # Se usa el estado de la fotografía solo cuando las fechas permiten incluir la fila.
     disponibles = registradas.loc[contacto_en_plazo | (sin_contactar & primer_contacto.isna())]
-    puntos_canal = _puntos_por_canal(disponibles, configuracion.peso_canal)
 
     telefono = registradas["telefono_normalizado"]
     telefonos_repetidos = telefono[telefono.notna() & telefono.duplicated(keep=False)]
@@ -112,17 +126,21 @@ def generar_cola(
     sin_contactar = cola["estado"].eq("sin_contactar")
     no_contesta = cola["estado"].eq("no_contesta")
     espera = (fecha - cola["fecha_registro"]).dt.total_seconds().div(60).where(sin_contactar)
-    critica = espera.gt(configuracion.horas_criticas * 60)
+    umbral_minutos = configuracion.horas_criticas * 60
+    critica = espera.gt(umbral_minutos)
     cola["espera_minutos"] = espera
     cola["puntos_estado"] = cola["estado"].map(configuracion.puntos_por_estado)
-    cola["puntos_espera"] = 0
-    for minimo, puntos in TRAMOS_ESPERA:
-        cola.loc[espera.ge(minimo), "puntos_espera"] = puntos
-    cola.loc[espera.gt(MINUTOS_MAXIMA_ESPERA), "puntos_espera"] = PUNTOS_ESPERA_CRITICA
-    cola["puntos_espera"] = (
-        cola["puntos_espera"] / CONFIGURACION_INICIAL.peso_espera * configuracion.peso_espera
-    )
-    cola["puntos_canal"] = cola["canal"].map(puntos_canal).fillna(0.0)
+    if historico:
+        tramos = pd.Series(0, index=cola.index)
+        for minimo, puntos in TRAMOS_ESPERA:
+            tramos.loc[espera.ge(minimo)] = puntos
+        tramos.loc[espera.gt(MINUTOS_MAXIMA_ESPERA)] = PUNTOS_ESPERA_CRITICA
+        cola["puntos_espera"] = tramos / PUNTOS_ESPERA_CRITICA * configuracion.peso_espera
+        puntos_canal = _puntos_por_canal(disponibles, configuracion.peso_canal)
+        cola["puntos_canal"] = cola["canal"].map(puntos_canal).fillna(0.0)
+    else:
+        cola["puntos_espera"] = espera.div(umbral_minutos).clip(0, 1).fillna(0) * configuracion.peso_espera
+        cola["puntos_canal"] = 0.0
     cola["puntuacion_total"] = cola[["puntos_estado", "puntos_espera", "puntos_canal"]].sum(axis=1)
 
     cola["nivel_prioridad"] = "Baja"
@@ -137,12 +155,12 @@ def generar_cola(
     cola.loc[sin_contactar, "accion_recomendada"] = "Realizar primer contacto"
     cola.loc[no_contesta, "accion_recomendada"] = "Revisar intento previo"
     cola.loc[cola["posible_duplicado"], "accion_recomendada"] = "Revisar posible duplicado"
-    cola["motivo"] = [_motivo(fila) for fila in cola.itertuples(index=False)]
+    cola["motivo"] = [_motivo(fila, historico) for fila in cola.itertuples(index=False)]
 
     cola["_critica"] = critica
-    cola["_orden_puntuacion"] = cola["puntuacion_total"].where(~critica, 0)
+    cola["_orden_bloque"] = cola["puntuacion_total"].where(~critica, 0) if historico else sin_contactar
     cola = cola.sort_values(
-        ["cola", "_critica", "_orden_puntuacion", "fecha_registro", "lead_id"],
+        ["cola", "_critica", "_orden_bloque", "fecha_registro", "lead_id"],
         ascending=[True, False, False, True, True],
     ).reset_index(drop=True)
     cola["posicion"] = cola.groupby("cola", sort=False).cumcount() + 1

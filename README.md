@@ -4,19 +4,21 @@ Aplicación interna de demostración para decidir qué solicitudes de informaci�
 
 Proyecto independiente para un reto de contratación del puesto Growth & AI Builder. Utiliza exclusivamente datos ficticios de demostración y no está afiliado a CLIVI.
 
-## Qué permite hacer
+## Vistas de trabajo
 
-- Consultar la cola principal y revisar los intentos sin respuesta en una cola secundaria.
-- Filtrar por asesor, canal y prioridad. Abrir el detalle de cada solicitud y ver su puntuación, motivo y acción recomendada.
-- Planificar el día según la capacidad del equipo, identificar críticas que quedarían pendientes y descargar el plan o la cola filtrada en CSV.
-- Proponer un reparto de solicitudes sin asesor, manteniendo el orden de prioridad y el límite de capacidad.
-- Consultar indicadores, gráficas y los resultados del experimento de aprendizaje automático.
+- **Asesor.** Selecciona tu nombre para ver la siguiente acción, el motivo, la espera y tus indicadores. La vista combina tu cartera con las solicitudes sin asignar. Permite registrar contacto realizado, sin respuesta, seguimiento, falta de interés o venta. Un posible duplicado exige confirmar la revisión. El caso gestionado sale del plan de esa jornada.
+- **Supervisor.** Ajusta la capacidad, filtra por asesor, canal y prioridad, consulta el detalle, propone un reparto y descarga el plan diario o la cola filtrada. La carga de CSV, el umbral crítico y la fecha manual están aquí.
+- **Análisis.** Consulta gráficas de atención, calidad de los CSV, los informes de calibración y la evaluación retrospectiva de Machine Learning.
+
+El reparto del supervisor es una propuesta. Una gestión de una solicitud compartida queda atribuida al asesor seleccionado dentro de su sesión. Elegir una vista o un asesor es parte de la demostración y no verifica identidad ni permisos.
 
 ## Cómo se ordena la cola
 
-La puntuación operativa va de 0 a 100. Por defecto combina **estado de atención (50 puntos)**, **tiempo de espera (40)** y **conversión histórica del canal (10)**. La configuración avanzada permite ajustar los pesos y el umbral crítico.
+La puntuación operativa combina **estado de atención (50 puntos)**, **espera lineal (50)** y **canal (0)**. Para primeras atenciones, los puntos de espera son `50 × min(espera / umbral, 1)`. El umbral inicial es **24 horas** y requiere validación operativa.
 
-Las solicitudes sin contactar que superan el umbral crítico, inicialmente 24 horas, van primero por antigüedad. Las demás se ordenan por puntuación y luego por antigüedad. Las ventas y los casos sin interés quedan fuera, los intentos sin respuesta van a la cola secundaria y los posibles duplicados requieren revisión.
+El orden se decide por bloques: críticas, primeras atenciones y seguimientos. Dentro de cada bloque se ordena por fecha de alta exacta e ID. Varias solicitudes pueden alcanzar 100 y conservar su orden por antigüedad. Ventas y casos sin interés salen de la cola. Los intentos sin respuesta van a revisión y los posibles duplicados conservan su marca.
+
+El **50/50/0** es una opción interpretable entre configuraciones equivalentes. Se probaron **5,151 ternas** en **51,510 configuraciones**, y **1,002** del frente robusto reprodujeron el orden lexicográfico. Con 25 cupos, la fotografía de calibración dejaba 92 de 117 críticas fuera del plan. La simulación permite comparar reglas y no mide ventas adicionales ni una reducción de la espera. [Estudio de pesos](CALIBRACION_PESOS.md) · [Estudio de prioridad](CALIBRACION_PRIORIDAD.md)
 
 ## Experimento de Machine Learning
 
@@ -39,7 +41,9 @@ Python, Pandas, Streamlit y Scikit-learn.
 | `app.py` | Interfaz de Streamlit |
 | `preparacion_datos.py` | Carga, limpieza y calidad de los datos |
 | `priorizacion.py` | Puntuación y orden de las colas |
+| `gestiones.py` | Captura y reproducción de gestiones de demostración |
 | `modelo.py` | Experimento predictivo reproducible |
+| `calibracion_prioridad.py`, `optimizacion_pesos.py` | Análisis reproducibles y comparación de políticas |
 | `data/` | CSV ficticios de solicitudes y gasto por canal |
 | `requirements.txt` | Dependencias |
 | `.streamlit/config.toml` | Tema y configuración compartida |
@@ -61,19 +65,23 @@ python -m pip install -r requirements.txt
 python -m streamlit run app.py --server.address 127.0.0.1
 ```
 
-Abre [http://127.0.0.1:8501](http://127.0.0.1:8501). La app carga los archivos de `data/` por defecto. Puedes sustituirlos desde **Archivos CSV** en la barra lateral.
+Abre [http://127.0.0.1:8501](http://127.0.0.1:8501). La app inicia en **Asesor** con los archivos de `data/`. La jornada simulada se fija a las 09:00 del día siguiente al último evento válido del CSV. Con los archivos de ejemplo es el **10 de noviembre de 2026**. Para cargar archivos o mover el reloj, abre **Supervisor**.
 
 Para reproducir el experimento:
 
 ```bash
 python modelo.py data/leads_ficticios.csv
+python calibracion_prioridad.py
+python optimizacion_pesos.py
 ```
 
-**Streamlit Community Cloud** · El punto de entrada para un futuro despliegue es `app.py` en `main`. Las dependencias y los datos de demostración están en el repositorio.
+**Streamlit Community Cloud.** Cuando se publique esta revisión, selecciona `app.py` como punto de entrada. La app usa `requirements.txt`, rutas relativas al proyecto y memoria de sesión para las gestiones. [Dependencias en Streamlit Community Cloud](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/app-dependencies)
 
 ## Limitaciones
 
-La fecha de la cola corresponde a una simulación histórica. Los CSV no contienen fechas para los cambios de resultado ni para el último seguimiento. La puntuación ordena la atención y la probabilidad individual de venta queda sin estimar. El reparto es una propuesta calculada con la capacidad global y la carga visible en el plan. Los teléfonos se usan internamente para detectar coincidencias y no se muestran ni se exportan.
+La cola parte de una fotografía histórica. Los CSV carecen de fechas de cambio de resultado y de último seguimiento. Las gestiones nuevas registran el instante simulado y la hora de captura en UTC. Se mantienen únicamente en la sesión activa de Streamlit, por archivo de solicitudes, y se pierden al recargar la página o reiniciar la app. No se comparten entre navegadores ni modifican los CSV. Al avanzar la fecha simulada, un caso pendiente puede volver en seguimiento o revisión. La sesión no sustituye un CRM.
+
+La puntuación describe atención y la probabilidad individual de venta queda sin estimar. Los teléfonos se usan para detectar coincidencias y se omiten de la interfaz y las descargas. La evaluación de usabilidad con participantes sigue pendiente. [Estado de sesión de Streamlit](https://docs.streamlit.io/develop/api-reference/caching-and-state/st.session_state)
 
 ## Uso de inteligencia artificial
 
