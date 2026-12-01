@@ -11,6 +11,7 @@ import pandas as pd
 import streamlit as st
 
 from gestiones import RESULTADOS_GESTION, corregir_gestion, crear_gestion, gestiones_jornada, solicitudes_con_gestiones
+from reparto import aplicar_reparto, completar_reparto, plan_por_capacidad
 from preparacion_datos import leer_csv, limpiar_gasto, limpiar_solicitudes
 from priorizacion import (
     CONFIGURACION_INICIAL,
@@ -129,9 +130,23 @@ def formato_espera(minutos, completo=False):
     return f"{minutos} min"
 
 
+def tarjeta(destino, titulo, valor, descripcion, clave, critica=False):
+    tono = "critica" if critica else "neutra"
+    with destino, st.container(key=f"tarjeta-{tono}-{clave}", border=True, gap="small"):
+        st.metric(titulo, valor)
+        st.caption(descripcion)
+
+
+def mostrar_cobertura(titulo, incluidas, total):
+    if total:
+        st.progress(incluidas / total, text=f"{titulo} · {incluidas:,} de {total:,} ({incluidas / total:.0%})")
+    else:
+        st.caption(f"{titulo} · Sin solicitudes en este grupo.")
+
+
 def mostrar_tabla(cola, altura):
     vista = cola[list(COLUMNAS_VISTA)].copy()
-    vista["estado"] = vista["estado"].map(ESTADOS_VISIBLES)
+    vista["estado"] = vista["estado"].map({**ESTADOS_VISIBLES, "sin_contactar": "Primera atención"})
     vista["espera_minutos"] = vista["espera_minutos"].map(formato_espera)
     vista = vista.rename(columns=COLUMNAS_VISTA)
     estilo = vista.style.map(COLORES_PRIORIDAD.get, subset=["Prioridad"])
@@ -187,15 +202,8 @@ def encabezado(fecha):
             border-radius: .5rem;
             padding: .7rem 1rem;
         }
-        .st-key-indicadores [data-testid="stMetric"] { background: #FFFFFF; }
-        .st-key-indicador-pendientes, .st-key-indicador-criticas, .st-key-indicador-gestiones {
-            background: #FFFFFF;
-        }
-        .st-key-indicador-criticas [data-testid="stMetricValue"] { color: #8E312A; }
-        .st-key-indicadores [data-testid="stColumn"]:nth-child(2) [data-testid="stMetricValue"] {
-            color: #8E312A;
-        }
-        .st-key-resumen_plan { background: #FFFFFF; }
+        [class*="st-key-tarjeta-"] { background: #FFFFFF; }
+        [class*="st-key-tarjeta-critica-"] [data-testid="stMetricValue"] { color: #8E312A; }
         </style>
     """)
     with st.container(key="encabezado"):
@@ -258,18 +266,21 @@ def explicar_algoritmo(configuracion):
 """)
 
 
-def mostrar_plan(principal, plan, capacidad, fecha):
-    fuera = principal.iloc[capacidad:]
+def mostrar_plan(principal, plan, capacidad, disponibles, fecha):
+    fuera = principal.drop(index=plan.index)
     criticas_fuera = int(fuera["nivel_prioridad"].eq("Crítica").sum())
+    total_criticas = int(principal["nivel_prioridad"].eq("Crítica").sum())
     st.subheader("Plan diario")
-    with st.container(key="resumen_plan", border=True):
-        atendibles, pendientes, criticas = st.columns(3)
-        atendibles.metric("En el plan", len(plan))
-        pendientes.metric("Después del plan", len(fuera))
-        criticas.metric("Críticas fuera del plan", criticas_fuera)
+    st.caption(f"El equipo tiene {capacidad:,} cupos diarios y quedan {disponibles:,}. Los filtros muestran una parte del plan sin redistribuir cupos.")
+    atendibles, pendientes, criticas = st.columns(3)
+    tarjeta(atendibles, "En el plan", len(plan), "Solicitudes de la cola principal que caben en los cupos del equipo.", "plan")
+    tarjeta(pendientes, "Después del plan", len(fuera), "Solicitudes de la cola principal que quedan fuera, incluidas las críticas.", "fuera")
+    tarjeta(criticas, "Críticas fuera del plan", criticas_fuera, "Parte de las pendientes que superó el plazo sin primer contacto.", "criticas-fuera", bool(criticas_fuera))
+    mostrar_cobertura("Cobertura de la cola principal", len(plan), len(principal))
+    mostrar_cobertura("Cobertura de solicitudes críticas", total_criticas - criticas_fuera, total_criticas)
     if criticas_fuera:
         st.warning(
-            f"La capacidad de {capacidad:,} cupos deja {criticas_fuera:,} solicitudes críticas fuera del plan."
+            f"Se necesitan al menos {criticas_fuera:,} cupos adicionales entre los responsables de las críticas fuera del plan."
         )
     if principal.empty:
         st.info("No hay solicitudes en la cola principal con estos filtros y esta fecha.")
@@ -291,9 +302,10 @@ def mostrar_plan(principal, plan, capacidad, fecha):
             on_click="ignore",
         )
     if plan.empty:
-        st.info("El plan está vacío. Aumenta la capacidad diaria para incluir solicitudes.")
+        st.info("Ninguna solicitud del plan coincide con los filtros actuales.")
     else:
         mostrar_tabla(plan, 465)
+        st.caption("El plan conserva el orden de la cola principal. Las revisiones de posibles duplicados también ocupan cupo.")
 
 
 def mostrar_detalle(cola, configuracion):
@@ -313,13 +325,20 @@ def mostrar_detalle(cola, configuracion):
 
     solicitud = cola.loc[etiquetas.eq(elegida)].iloc[0]
     st.subheader(f"Cola {solicitud['cola'].lower()} · posición {solicitud['posicion']}")
-    st.metric("Puntuación de prioridad", f"{solicitud['puntuacion_total']:.2f} / 100")
-    st.caption("La puntuación ordena la atención. La probabilidad individual de venta queda sin estimar.")
+    tarjeta(st.container(), "Puntuación de prioridad", f"{solicitud['puntuacion_total']:.2f} / 100",
+            "Puntos de atención de esta solicitud. La probabilidad de venta queda sin estimar.", "detalle",
+            solicitud["nivel_prioridad"] == "Crítica")
+    descripciones = {
+        "estado": "Puntos por la etapa actual de atención.",
+        "espera": "Puntos por tiempo desde el registro para primeras atenciones.",
+        "canal": "El canal queda fuera de la puntuación operativa.",
+    }
     for columna, (campo, etiqueta) in zip(st.columns(3), PESOS.items()):
         componente = campo.removeprefix("peso_")
         puntos = solicitud[f"puntos_{componente}"]
         maximo = getattr(configuracion, campo)
-        columna.metric(etiqueta, f"{puntos:.2f} / {maximo}" if maximo else "0 puntos", border=True)
+        tarjeta(columna, etiqueta, f"{puntos:.2f} / {maximo}" if maximo else "0 puntos",
+                descripciones[componente], f"detalle-{componente}")
     espera = formato_espera(solicitud["espera_minutos"], completo=True)
     st.markdown(f"**Tiempo de espera** · {espera}")
     st.markdown(f"**Motivo** · {solicitud['motivo']}")
@@ -332,39 +351,36 @@ def mostrar_detalle(cola, configuracion):
         st.warning("Posible duplicado. Revisa las solicitudes relacionadas antes de contactar.")
 
 
-def proponer_asesores(plan, asesores):
-    """Equilibra los cupos ya ocupados y los propuestos dentro del plan diario."""
-    carga = Counter(plan["asesor"])
-    propuesta = {}
-    if asesores:
-        for indice in plan.index[plan["asesor"].eq("Sin asignar")]:
-            asesor = min(asesores, key=lambda nombre: (carga[nombre], nombre))
-            propuesta[indice] = asesor
-            carga[asesor] += 1
-    return pd.Series(propuesta, dtype="string")
-
-
-def mostrar_sin_asignar(cola, plan, asesores):
-    disponibles = st.multiselect(
-        "Asesores disponibles", asesores, placeholder="Elige uno o más asesores", key="asesores_reparto"
-    )
-    st.caption("La propuesta usa los cupos de la cola principal y equilibra la carga de los asesores seleccionados.")
-    sin_asesor = cola.loc[cola["asesor"].eq("Sin asignar")]
-    if sin_asesor.empty:
-        st.info("No hay solicitudes sin asesor con estos filtros y esta fecha.")
+def mostrar_distribucion(cola, plan, capacidades, restantes, reparto, transferibles):
+    st.caption("La app asigna responsables al iniciar la jornada. Estar en la cartera de un asesor no garantiza un cupo en el plan.")
+    base = cola.loc[~cola["lead_id"].isin(transferibles)]
+    equipo = pd.DataFrame({"Capacidad individual": capacidades, "Cupos restantes": restantes})
+    equipo["Asignación existente"] = base["asesor"].value_counts()
+    equipo["Reparto de sesión"] = cola.loc[cola["lead_id"].isin(transferibles), "asesor"].value_counts()
+    equipo["En el plan"] = plan["asesor"].value_counts()
+    equipo = equipo.fillna(0).astype(int).rename_axis("Asesor").reset_index()
+    if not equipo.empty:
+        st.bar_chart(equipo, x="Asesor", y=["Asignación existente", "Reparto de sesión"],
+                     horizontal=True, stack=True, color=["#A7B6BE", "#0B6370"])
+        st.caption("Las barras muestran toda la cartera pendiente filtrada, incluida la revisión. La tabla separa carga, cupos y plan.")
+        st.dataframe(equipo, hide_index=True, width="stretch")
+        st.caption("La capacidad individual es el límite diario de cada asesor. En el plan cuenta solo los pendientes programados.")
+    movibles = cola.loc[cola["lead_id"].isin(transferibles)]
+    if movibles.empty or not capacidades:
+        st.info("No hay asignaciones de sesión para cambiar con estos filtros.")
         return
-
-    propuesta = proponer_asesores(plan, disponibles)
-    st.markdown(f"**{len(propuesta):,} de {len(sin_asesor):,} solicitudes** con asesor propuesto")
-    st.caption("La propuesta es solo para consulta. Cada solicitud conserva su acción de contacto o revisión.")
-    vista = sin_asesor[["cola", "posicion", "lead_id", "nivel_prioridad", "accion_recomendada"]].rename(
-        columns={"cola": "Cola", **COLUMNAS_VISTA}
-    )
-    vista["Situación"] = "Fuera del plan"
-    vista.loc[vista["Cola"].eq("Secundaria"), "Situación"] = "Revisión secundaria"
-    vista.loc[vista.index.isin(plan.index), "Situación"] = "En el plan"
-    vista["Asesor propuesto"] = propuesta.reindex(vista.index).fillna("—")
-    st.dataframe(vista, hide_index=True, width="stretch")
+    with st.expander("Modificar el reparto"):
+        st.caption("Puedes cambiar de asesor las solicitudes del reparto de sesión. Se conservan las asignaciones del CSV y las gestiones previas.")
+        opciones = dict(zip(movibles["lead_id"], movibles["asesor"]))
+        solicitud = st.selectbox("Solicitud del reparto", list(opciones), index=None,
+                                 format_func=lambda lead_id: f"{lead_id} · {opciones[lead_id]}")
+        if solicitud is None:
+            return
+        asesores = list(capacidades)
+        nuevo = st.selectbox("Asesor responsable", asesores, index=asesores.index(opciones[solicitud]))
+        if st.button("Cambiar asignación"):
+            reparto[solicitud] = nuevo
+            st.rerun()
 
 
 def mostrar_analisis(principal):
@@ -372,14 +388,16 @@ def mostrar_analisis(principal):
         st.info("No hay solicitudes en la cola principal para analizar con estos filtros y esta fecha.")
         return
 
-    st.caption("Datos de la cola principal con los filtros actuales, antes del límite de capacidad.")
+    st.caption("Cola principal de la jornada simulada, antes de aplicar los cupos del equipo.")
     asesores, prioridades = st.columns(2)
     asesores.markdown("**Pendientes por asesor**")
     por_asesor = principal["asesor"].value_counts().rename_axis("Asesor").reset_index(name="Solicitudes")
     asesores.bar_chart(por_asesor, x="Asesor", y="Solicitudes", horizontal=True, color="#0B6370")
+    asesores.caption("Cada barra cuenta pendientes de la cola principal. «Sin asignar» agrupa casos que quedaron sin responsable.")
     prioridades.markdown("**Distribución por prioridad**")
     por_nivel = principal["nivel_prioridad"].value_counts().reindex(list(COLORES_PRIORIDAD), fill_value=0)
     prioridades.bar_chart(por_nivel, x_label="Prioridad", y_label="Solicitudes", color="#387F7A", sort=False)
+    prioridades.caption("Los niveles agrupan pendientes de la cola principal. Los casos sin respuesta se revisan aparte.")
 
     st.markdown("**Antigüedad de las solicitudes sin contactar**")
     espera = principal.loc[principal["estado"].eq("sin_contactar"), "espera_minutos"].dropna()
@@ -395,6 +413,7 @@ def mostrar_analisis(principal):
     st.bar_chart(
         tramos.value_counts(sort=False), x_label="Tiempo de espera", y_label="Solicitudes", color="#0B6370", sort=False
     )
+    st.caption("Tiempo desde el registro hasta el corte de simulación. Solo incluye solicitudes sin primer intento.")
 
 
 def mostrar_evaluacion_modelo():
@@ -403,6 +422,11 @@ def mostrar_evaluacion_modelo():
     informe = json.loads((RAIZ / "data" / "evaluacion_ml.json").read_text(encoding="utf-8"))
     resultados = informe["resultados"]
     k = st.selectbox("Cupos evaluados", informe["capacidades"], index=1)
+    datos_train, datos_eval = informe["entrenamiento"], informe["evaluacion"]
+    a, b, c = st.columns(3)
+    tarjeta(a, "Solicitudes de entrenamiento", datos_train["registros"], "Filas con las que se ajustaron los modelos. Quedaron fuera de la evaluación final.", "ml-ajuste")
+    tarjeta(b, "Solicitudes de evaluación", datos_eval["registros"], "Filas posteriores al corte temporal, reservadas para comparar.", "ml-evaluacion")
+    tarjeta(c, "Ventas registradas en evaluación", datos_eval["ventas"], "Ventas observadas en evaluación. Son la base del recall y del lift.", "ml-ventas")
     columnas = {
         f"precision_{k}": "Precisión", f"recall_{k}": "Recall", f"lift_{k}": "Lift",
         f"ventas_{k}": "Ventas observadas", "roc_auc": "ROC-AUC", "ap": "Average Precision",
@@ -421,11 +445,25 @@ def mostrar_evaluacion_modelo():
         "Average Precision": st.column_config.NumberColumn(format="%.4f"),
         "Brier": st.column_config.NumberColumn(format="%.5f"),
     })
-    st.caption("Orden de referencia por precisión a 25 cupos. Un Brier menor indica menor error de probabilidad.")
+    st.caption("Se conserva el orden del informe por precisión en la capacidad de referencia, aunque cambies los cupos mostrados.")
+    canal = resultados["Por canal"]["evaluacion"][f"ventas_{k}"]["valor"]
+    modelos = tabla.loc[~tabla["Modelo"].isin(["Constante", "Por canal"])]
+    mejor = int(modelos["Ventas observadas"].max())
+    nombres = ", ".join(modelos.loc[modelos["Ventas observadas"].eq(mejor), "Modelo"])
     st.info(
-        "La cola sigue basada en reglas. A 25 cupos, el canal identificó 6 ventas registradas "
-        "y los mejores modelos identificaron 5. Los resultados variaron según la capacidad."
+        f"Con {k} cupos, la referencia por canal recuperó {int(canal)} ventas registradas. "
+        f"El mejor resultado entre los modelos fue {mejor} ({nombres}). La cola conserva las reglas de atención."
     )
+    with st.expander("Cómo leer las métricas"):
+        st.markdown(f"""
+- **ROC-AUC.** Qué tan bien quedan las ventas por delante de las solicitudes sin venta registrada.
+- **Average Precision.** Cuán concentradas quedan las ventas al recorrer la lista de mayor a menor puntuación.
+- **Precision@{k}.** De los primeros {k} casos, qué proporción tenía una venta registrada.
+- **Recall@{k}.** De todas las ventas de evaluación, qué proporción aparece entre los primeros {k} casos.
+- **Lift.** Cuántas veces supera esa precisión a la proporción de ventas en toda la muestra.
+- **Brier.** Error de las probabilidades estimadas frente a las ventas observadas. Menor es mejor.
+- **Ventas observadas.** Conteo de ventas ya registradas entre los casos elegidos.
+""")
     with st.expander("Muestra, incertidumbre y limitaciones"):
         st.write(
             f"Corte temporal: {informe['fecha_corte']}. Entrenamiento: {informe['entrenamiento']['registros']:,} "
@@ -437,6 +475,7 @@ def mostrar_evaluacion_modelo():
                 f"{limite:.1%}" for limite in m["evaluacion"][f"precision_{k}"]["ic95"]
             )} for nombre, m in resultados.items()
         ]), hide_index=True, width="stretch")
+        st.caption("El intervalo muestra cuánto varió la precisión al remuestrear grupos de solicitudes. Una franja amplia indica mayor incertidumbre.")
         st.write(
             "Los intervalos exploratorios remuestrean grupos de teléfono. El CSV carece de fechas de venta "
             "y las altas recientes pueden haber tenido menos tiempo para convertir. Identificar ventas del "
@@ -446,36 +485,40 @@ def mostrar_evaluacion_modelo():
                        "EXPERIMENTO_ML.md", mime="text/markdown", on_click="ignore")
 
 
-def mostrar_supervision(cola_base, asesores, capacidad, fecha, configuracion):
+def mostrar_supervision(cola_base, capacidades, restantes, capacidad, disponibles, fecha, configuracion, reparto, transferibles):
     st.header("Planificación del equipo")
     st.caption("Vista de demostración. La selección de vista no controla permisos.")
     with st.expander("Filtrar solicitudes"):
         cola = filtrar_cola(cola_base)
     principal = cola.loc[cola["cola"].eq("Principal")]
     secundaria = cola.loc[cola["cola"].eq("Secundaria")]
-    plan = principal.head(capacidad)
+    plan_equipo = plan_por_capacidad(cola_base.loc[cola_base["cola"].eq("Principal")], restantes, disponibles)
+    plan = plan_equipo.loc[plan_equipo.index.isin(principal.index)]
     with st.container(key="indicadores"):
         pendientes, criticas, sin_asesor, duplicadas = st.columns(4)
-        pendientes.metric("Pendientes de atención", len(principal), border=True)
-        criticas.metric("Solicitudes críticas", int(cola["nivel_prioridad"].eq("Crítica").sum()), border=True)
-        sin_asesor.metric("Sin asignar", int(cola["asesor"].eq("Sin asignar").sum()), border=True)
-        duplicadas.metric("Posibles duplicados", int(cola["posible_duplicado"].sum()), border=True)
+        total_criticas = int(cola["nivel_prioridad"].eq("Crítica").sum())
+        tarjeta(pendientes, "Pendientes de atención", len(principal), "Solo cola principal. Excluye los contactos sin respuesta.", "equipo-pendientes")
+        tarjeta(criticas, "Solicitudes críticas", total_criticas, f"Sin primer contacto tras {configuracion.horas_criticas:g} h. Incluye asignadas y compartidas.", "equipo-criticas", bool(total_criticas))
+        tarjeta(sin_asesor, "Sin asignar", int(cola["asesor"].eq("Sin asignar").sum()), "Solicitudes sin asesor en ambas colas.", "equipo-sin-asesor")
+        tarjeta(duplicadas, "Posibles duplicados", int(cola["posible_duplicado"].sum()), "Solicitudes marcadas para revisión en ambas colas. Cuenta filas.", "equipo-duplicadas")
+    st.caption("Indicadores de la jornada simulada con los filtros actuales. Excluyen las solicitudes cerradas y las ya gestionadas hoy.")
 
     tab_principal, tab_secundaria, tab_detalle, tab_sin_asesor = st.tabs(
         ["Plan diario", "Cola de revisión", "Detalle", "Distribución"]
     )
     with tab_principal:
-        mostrar_plan(principal, plan, capacidad, fecha)
+        mostrar_plan(principal, plan, capacidad, disponibles, fecha)
     with tab_secundaria:
         st.markdown(f"**{len(secundaria):,} solicitudes** para revisar antes de otro intento de contacto.")
         if secundaria.empty:
             st.info("No hay solicitudes en revisión con estos filtros y esta fecha.")
         else:
             mostrar_tabla(secundaria, 420)
+            st.caption("Casos filtrados que requieren revisar un intento previo antes de contactar de nuevo.")
     with tab_detalle:
         mostrar_detalle(cola, configuracion)
     with tab_sin_asesor:
-        mostrar_sin_asignar(cola, plan, asesores)
+        mostrar_distribucion(cola, plan, capacidades, restantes, reparto, transferibles)
 
 
 def formulario_gestion(solicitud, asesor, fecha, gestiones, origen):
@@ -503,29 +546,36 @@ def formulario_gestion(solicitud, asesor, fecha, gestiones, origen):
             st.rerun()
 
 
-def mostrar_recomendacion(solicitud, asesor, fecha, gestiones, origen):
+def mostrar_recomendacion(solicitud, asesor, fecha, gestiones, origen, en_plan=False):
     detalle, registro = st.columns([1.65, 1], gap="large")
     with detalle:
         st.subheader(f"Solicitud {solicitud['lead_id']}")
+        critica = solicitud["nivel_prioridad"] == "Crítica"
+        etapa = {
+            "sin_contactar": "Primera atención",
+            "en_seguimiento": "Seguimiento",
+            "no_contesta": "Contacto sin respuesta",
+        }[solicitud["estado"]]
+        st.markdown(f":red[**Atención crítica**] · {etapa}" if critica else f"**{etapa}**")
+        if origen == "principal":
+            st.caption("Incluida en el plan de hoy." if en_plan else "Asignada a tu cartera · fuera del plan de hoy.")
         st.markdown(f"**{solicitud['accion_recomendada']}**")
         st.write(solicitud["motivo"])
         a, b, c = st.columns(3)
-        a.metric("Espera", formato_espera(solicitud["espera_minutos"]))
-        b.metric("Estado", ESTADOS_VISIBLES[solicitud["estado"]])
-        c.metric("Prioridad", solicitud["nivel_prioridad"])
-        if solicitud["asesor"] == "Sin asignar":
-            st.caption("Al gestionar esta solicitud, se te asigna temporalmente en esta sesión. La asignación no se sincroniza entre usuarios.")
+        tarjeta(a, "Espera", formato_espera(solicitud["espera_minutos"]), "Desde el alta si falta un primer intento.", f"espera-{origen}")
+        tarjeta(b, "Estado", ESTADOS_VISIBLES[solicitud["estado"]], "Etapa actual de atención.", f"estado-{origen}")
+        tarjeta(c, "Prioridad", solicitud["nivel_prioridad"], "Las críticas van primero por antigüedad.", f"prioridad-{origen}", critica)
     with registro:
         formulario_gestion(solicitud, asesor, fecha, gestiones, origen)
 
 
-def mostrar_asesor(cola, asesores, ids_gestionables, fecha, gestiones):
+def mostrar_asesor(cola, capacidades, plan, ids_gestionables, fecha, gestiones):
     st.header("Mi jornada")
-    if not asesores:
-        st.info("El CSV activo no contiene asesores para esta jornada. Consulta la cola en Supervisor.")
+    if not capacidades:
+        st.info("El CSV activo no contiene asesores para esta jornada. Consulta la cola en Gestión del equipo.")
         return
     asesor = st.selectbox(
-        "¿Qué asesor eres?", asesores, index=None, placeholder="Selecciona tu nombre", key="asesor_jornada",
+        "¿Qué asesor eres?", list(capacidades), index=None, placeholder="Selecciona tu nombre", key="asesor_jornada",
     )
     if asesor is None:
         return
@@ -536,42 +586,40 @@ def mostrar_asesor(cola, asesores, ids_gestionables, fecha, gestiones):
     correccion = st.session_state.pop("gestion_corregida", None)
     if correccion:
         st.success(correccion)
-    disponibles = cola.loc[cola["asesor"].isin([asesor, "Sin asignar"])]
+    disponibles = cola.loc[cola["asesor"].eq(asesor)]
     principal = disponibles.loc[disponibles["cola"].eq("Principal")]
     secundaria = disponibles.loc[disponibles["cola"].eq("Secundaria")]
     hechas = [g for g in gestiones_jornada(gestiones, fecha) if g.asesor == asesor]
     with st.container(key="indicadores"):
         asignadas, criticas, registradas = st.columns(3)
-        sin_asignar = principal["asesor"].eq("Sin asignar")
-        with asignadas, st.container(key="indicador-pendientes", border=True, gap="small"):
-            st.metric("Mis pendientes", int(principal["asesor"].eq(asesor).sum()))
-            st.caption("Cartera personal.")
-        with criticas, st.container(key="indicador-criticas", border=True, gap="small"):
-            st.metric("Críticas sin asignar", int((sin_asignar & principal["nivel_prioridad"].eq("Crítica")).sum()))
-            st.caption("Compartidas por el equipo.")
-        with registradas, st.container(key="indicador-gestiones", border=True, gap="small"):
-            st.metric("Mis gestiones de hoy", len(hechas))
-            st.caption("Atendidas por mí.")
-    st.caption("La lista incluye tu cartera y las solicitudes sin asignar de esta sesión.")
+        total_criticas = int(principal["nivel_prioridad"].eq("Crítica").sum())
+        tarjeta(asignadas, "Mis pendientes", len(principal), "Cartera personal.", "mis-pendientes")
+        tarjeta(criticas, "Mis críticas", total_criticas, "Requieren atención urgente.", "mis-criticas", bool(total_criticas))
+        tarjeta(registradas, "Mis gestiones de hoy", len(hechas), "Atendidas por mí.", "mis-gestiones")
+    st.caption("Tus críticas forman parte de tus pendientes. Los contactos sin respuesta se revisan aparte.")
+    capacidad = capacidades[asesor]
+    mostrar_cobertura("Avance sobre tus cupos diarios", min(len(hechas), capacidad), capacidad)
+    st.caption(f"Registraste {len(hechas)} gestiones. El plan del equipo incluye {int(plan['asesor'].eq(asesor).sum())} pendientes de tu cartera.")
 
     gestionables = principal.loc[principal["lead_id"].isin(ids_gestionables)]
     if len(gestionables) != len(principal):
-        st.warning("Las solicitudes sin un ID único requieren revisión en Supervisor.")
+        st.warning("Las solicitudes sin un ID único requieren revisión en Gestión del equipo.")
     if gestionables.empty:
         st.info("No hay solicitudes listas para gestionar en tu cola principal.")
     else:
         st.markdown("**Siguiente acción**")
         with st.container(border=True):
-            mostrar_recomendacion(gestionables.iloc[0], asesor, fecha, gestiones, "principal")
+            mostrar_recomendacion(gestionables.iloc[0], asesor, fecha, gestiones, "principal", gestionables.index[0] in plan.index)
         siguientes = gestionables.iloc[1:6]
         if not siguientes.empty:
             st.subheader("Después de esta solicitud")
             mostrar_tabla(siguientes, 225)
+            st.caption("El orden de tu cartera se mantiene aunque algunas solicitudes queden fuera del plan.")
 
     with st.expander("Contactos sin respuesta"):
         st.caption(
             f"{len(secundaria)} solicitudes en la cola secundaria. Ya hubo un intento de contacto y la persona no contestó. "
-            "Revisa el historial antes de intentar nuevamente. Estos casos se consultan aparte de Mis pendientes y Críticas sin asignar."
+            "Revisa el historial antes de intentar nuevamente. Estos casos se consultan aparte de Mis pendientes y Mis críticas."
         )
         revisar = secundaria.loc[secundaria["lead_id"].isin(ids_gestionables)]
         if not revisar.empty:
@@ -599,6 +647,7 @@ def mostrar_historial(hechas, gestiones):
              "Registro UTC": g.registrada_utc.strftime("%d/%m/%Y %H:%M:%S")}
             for g in reversed(hechas)
         ]), hide_index=True, width="stretch")
+        st.caption("Solo aparecen las gestiones del asesor seleccionado en esta jornada.")
         seleccionada = st.selectbox("Gestión a corregir", [g.lead_id for g in reversed(hechas)], index=None)
         if seleccionada is None:
             return
@@ -629,6 +678,7 @@ def mostrar_calidad(calidad_solicitudes, calidad_gasto):
         st.caption(f"{filas:,} filas · {columnas} columnas del CSV activo")
         faltantes = pd.Series(calidad["faltantes_origen"], name="Valores faltantes")
         st.dataframe(faltantes.rename_axis("Campo").reset_index(), hide_index=True, width="stretch")
+        st.caption("Cuenta celdas vacías del archivo activo por campo. Una fila puede tener varios campos vacíos.")
         with st.expander(f"Comprobaciones de {titulo.lower()}"):
             st.json({k: v for k, v in calidad.items() if k not in ("faltantes_origen", "columnas", "dimensiones_origen")},
                     expanded=False)
@@ -637,8 +687,7 @@ def mostrar_calidad(calidad_solicitudes, calidad_gasto):
 def mostrar_metodologia(configuracion):
     st.subheader("Calibración de prioridad")
     st.write(
-        "Se evaluaron 5,151 ternas de pesos en 51,510 configuraciones. "
-        "El frente robusto agrupó 1,002 configuraciones equivalentes al orden por antigüedad."
+        "Los informes comparan configuraciones de pesos y muestran cuáles reproducen el orden por antigüedad."
     )
     explicar_algoritmo(configuracion)
     for fichero, nombre in [
@@ -665,8 +714,9 @@ def mostrar_informes(cola, calidad, configuracion):
 def main():
     st.set_page_config(page_title="CLIVI Smart Queue", layout="wide", initial_sidebar_state="expanded")
     cabecera = st.container()
-    vista = st.radio("Vista de trabajo", ["Asesor", "Supervisor", "Análisis"], horizontal=True)
-    if vista == "Supervisor":
+    vista = st.radio("Vista de trabajo", ["Asesor", "Gestión del equipo", "Análisis"], horizontal=True)
+    gestion_equipo = vista == "Gestión del equipo"
+    if gestion_equipo:
         with st.sidebar:
             st.header("Planificación")
             controles_archivos()
@@ -676,11 +726,11 @@ def main():
     if solicitudes is not None and solicitudes["fecha_registro"].notna().any():
         automatica = fecha_evaluacion_inicial(solicitudes)
     capacidad = st.session_state.get("capacidad_activa", CAPACIDAD_INICIAL)
-    if vista == "Supervisor":
+    if gestion_equipo:
         with st.sidebar:
             cupos = st.number_input(
-                "Capacidad diaria", min_value=0, value=capacidad, step=1, key="control_capacidad",
-                help="Cupos de la cola principal, incluidos los casos que requieren revisión.",
+                "Tope diario del equipo", min_value=0, value=capacidad, step=1, key="control_capacidad",
+                help="Límite total de gestiones de la jornada. El plan también está limitado por los cupos individuales.",
             )
             if cupos is not None:
                 capacidad = st.session_state["capacidad_activa"] = cupos
@@ -694,24 +744,55 @@ def main():
     with cabecera:
         encabezado(fecha)
     if solicitudes is None or fecha is None:
-        st.info("En Supervisor puedes cargar un CSV de solicitudes con fechas válidas.")
+        st.info("En Gestión del equipo puedes cargar un CSV de solicitudes con fechas válidas.")
         return
 
     gestiones = st.session_state.setdefault("gestiones_por_csv", {}).setdefault(clave_datos, [])
     operativas = solicitudes_con_gestiones(solicitudes, gestiones, fecha)
     cola = generar_cola(operativas, fecha, configuracion)
-    hechas = {g.lead_id for g in gestiones_jornada(gestiones, fecha)}
+    gestiones_hoy = gestiones_jornada(gestiones, fecha)
+    hechas = {g.lead_id for g in gestiones_hoy}
     cola = cola.loc[~cola["lead_id"].isin(hechas)].copy()
     cola["posicion"] = cola.groupby("cola", sort=False).cumcount() + 1
     asesores_del_corte = operativas.loc[operativas["fecha_registro"].le(fecha), "asesor"]
     asesores = sorted(set(asesores_del_corte.dropna()) - {"Sin asignar"})
+    configuradas = st.session_state.setdefault("capacidades_por_csv", {}).setdefault(clave_datos, {})
+    if asesores:
+        base, resto = divmod(CAPACIDAD_INICIAL, len(asesores))
+        for i, asesor in enumerate(asesores):
+            configuradas.setdefault(asesor, base + (i < resto))
+    if gestion_equipo and asesores:
+        with st.sidebar, st.expander("Capacidad individual"):
+            st.caption("Cupos diarios por asesor. Cambiarlos ajusta el plan sin mover asignaciones existentes.")
+            for asesor in asesores:
+                cupos = st.number_input(asesor, min_value=0, value=configuradas[asesor], step=1,
+                                        key=f"capacidad_{clave_datos}_{asesor}")
+                if cupos is not None:
+                    configuradas[asesor] = cupos
+    capacidades = {asesor: configuradas[asesor] for asesor in asesores}
+    por_asesor = Counter(g.asesor for g in gestiones_hoy)
+    restantes = {asesor: max(cupos - por_asesor[asesor], 0) for asesor, cupos in capacidades.items()}
+    capacidad_total = min(capacidad, sum(capacidades.values()))
+    disponibles = min(max(capacidad - len(gestiones_hoy), 0), sum(restantes.values()))
+
+    ids = solicitudes["lead_id"]
+    ids_gestionables = set(ids.loc[ids.notna() & ~ids.duplicated(keep=False)])
+    transferibles = set(cola.loc[cola["asesor"].eq("Sin asignar"), "lead_id"]) & ids_gestionables
+    repartos = st.session_state.setdefault("repartos_por_csv", {}).setdefault(clave_datos, {})
+    jornada = fecha.date()
+    if jornada not in repartos:
+        anterior = max((dia for dia in repartos if dia < jornada), default=None)
+        repartos[jornada] = repartos.get(anterior, {}).copy()
+    reparto = repartos[jornada]
+    if transferibles.difference(reparto):
+        completar_reparto(cola, reparto, restantes, ids_gestionables)
+    cola = aplicar_reparto(cola, reparto, ids_gestionables)
 
     if vista == "Asesor":
-        ids = solicitudes["lead_id"]
-        ids_gestionables = ids.loc[ids.notna() & ~ids.duplicated(keep=False)]
-        mostrar_asesor(cola, asesores, ids_gestionables, fecha, gestiones)
-    elif vista == "Supervisor":
-        mostrar_supervision(cola, asesores, capacidad, fecha, configuracion)
+        plan = plan_por_capacidad(cola.loc[cola["cola"].eq("Principal")], restantes, disponibles)
+        mostrar_asesor(cola, capacidades, plan, ids_gestionables, fecha, gestiones)
+    elif gestion_equipo:
+        mostrar_supervision(cola, capacidades, restantes, capacidad_total, disponibles, fecha, configuracion, reparto, transferibles)
     else:
         _, calidad_gasto, _ = cargar_datos(*ARCHIVOS[1])
         mostrar_informes(cola, (calidad, calidad_gasto), configuracion)

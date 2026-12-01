@@ -6,11 +6,11 @@ Proyecto independiente para un reto de contratación del puesto Growth & AI Buil
 
 ## Vistas de trabajo
 
-- **Asesor.** Selecciona tu nombre para ver la siguiente acción, el motivo, la espera y tus indicadores. La vista combina tu cartera con las solicitudes sin asignar. Permite registrar contacto realizado, sin respuesta, seguimiento, falta de interés o venta. Un posible duplicado exige confirmar la revisión. El caso gestionado sale del plan de esa jornada.
-- **Supervisor.** Ajusta la capacidad, filtra por asesor, canal y prioridad, consulta el detalle, propone un reparto y descarga el plan diario o la cola filtrada. La carga de CSV, el umbral crítico y la fecha manual están aquí.
+- **Asesor.** Selecciona tu nombre para ver tu cartera personal, tus críticas y tus gestiones. La siguiente solicitud muestra el motivo, la espera y si tiene cupo en el plan. Los contactos sin respuesta de tu cartera se revisan por separado. Puedes registrar, corregir y deshacer gestiones. Un posible duplicado exige confirmar la revisión.
+- **Gestión del equipo.** Consulta la carga por asesor, los cupos individuales y del equipo, la cobertura del plan y las críticas que quedan fuera. Puedes ajustar capacidades, modificar el reparto de la sesión, filtrar y descargar el plan diario o la cola filtrada. Aquí también se cargan los CSV y se ajustan el umbral crítico y la fecha simulada.
 - **Análisis.** Consulta gráficas de atención, calidad de los CSV, los informes de calibración y la evaluación retrospectiva de Machine Learning.
 
-El reparto del supervisor es una propuesta. Una gestión de una solicitud compartida queda atribuida al asesor seleccionado dentro de su sesión. Elegir una vista o un asesor es parte de la demostración y no verifica identidad ni permisos.
+El reparto funciona desde el inicio de la jornada. Conserva los responsables existentes y distribuye los casos sin asesor en el orden vigente, según la carga y los cupos de cada persona. Las asignaciones se mantienen al registrar o corregir gestiones. El plan incluye únicamente solicitudes de la cola principal que caben en los cupos restantes individuales y del equipo. Una solicitud asignada puede quedar fuera del plan. Elegir una vista o un asesor es parte de la demostración y no verifica identidad ni permisos.
 
 ## Cómo se ordena la cola
 
@@ -46,6 +46,7 @@ Python, Pandas, Streamlit y Scikit-learn.
 | `preparacion_datos.py` | Carga, limpieza y calidad de los datos |
 | `priorizacion.py` | Puntuación y orden de las colas |
 | `gestiones.py` | Captura y reproducción de gestiones de demostración |
+| `reparto.py` | Reparto temporal y plan sujeto a cupos individuales y de equipo |
 | `modelo.py` | Experimento predictivo reproducible |
 | `calibracion_prioridad.py`, `optimizacion_pesos.py` | Análisis reproducibles y comparación de políticas |
 | `data/` | CSV ficticios de solicitudes y gasto por canal |
@@ -69,7 +70,7 @@ python -m pip install -r requirements.txt
 python -m streamlit run app.py --server.address 127.0.0.1
 ```
 
-Abre [http://127.0.0.1:8501](http://127.0.0.1:8501). La app inicia en **Asesor** con los archivos de `data/`. La jornada simulada se fija a las 09:00 del día siguiente al último evento válido del CSV. Con los archivos de ejemplo es el **10 de noviembre de 2026**. Para cargar archivos o mover el reloj, abre **Supervisor**.
+Abre [http://127.0.0.1:8501](http://127.0.0.1:8501). La app inicia en **Asesor** con los archivos de `data/`. La jornada simulada se fija a las 09:00 del día siguiente al último evento válido del CSV. Con los archivos de ejemplo es el **10 de noviembre de 2026**. Para cargar archivos o mover el reloj, abre **Gestión del equipo**.
 
 Para reproducir el experimento:
 
@@ -79,11 +80,11 @@ python calibracion_prioridad.py
 python optimizacion_pesos.py
 ```
 
-**Streamlit Community Cloud.** Cuando se publique esta revisión, selecciona `app.py` como punto de entrada. La app usa `requirements.txt`, rutas relativas al proyecto y memoria de sesión para las gestiones. [Dependencias en Streamlit Community Cloud](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/app-dependencies)
+**Streamlit Community Cloud.** Selecciona `app.py` como punto de entrada. La app usa `requirements.txt`, rutas relativas al proyecto y Session State para las gestiones y el reparto. [Dependencias en Streamlit Community Cloud](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/app-dependencies)
 
 ## Limitaciones
 
-La cola parte de una fotografía histórica. Los CSV carecen de fechas de cambio de resultado y de último seguimiento. Las gestiones nuevas registran el instante simulado y la hora de captura en UTC. Se mantienen únicamente en la sesión activa de Streamlit, por archivo de solicitudes, y se pierden al recargar la página o reiniciar la app. No se comparten entre navegadores ni modifican los CSV. Al avanzar la fecha simulada, un caso pendiente puede volver en seguimiento o revisión. La sesión no sustituye un CRM.
+La cola parte de una fotografía histórica. Los CSV carecen de fechas de cambio de resultado y de último seguimiento. Las gestiones nuevas registran el instante simulado y la hora de captura en UTC. Tanto las gestiones como las asignaciones son temporales. Se guardan en Session State por archivo de solicitudes y se pierden al recargar la página o reiniciar la app. Cada navegador tiene su propia sesión, sin sincronización ni cambios en los CSV. Al avanzar la fecha simulada, un caso pendiente puede volver en seguimiento o revisión.
 
 La puntuación describe atención y la probabilidad individual de venta queda sin estimar. Los teléfonos se usan para detectar coincidencias y se omiten de la interfaz y las descargas. La evaluación de usabilidad con participantes sigue pendiente. [Estado de sesión de Streamlit](https://docs.streamlit.io/develop/api-reference/caching-and-state/st.session_state)
 
