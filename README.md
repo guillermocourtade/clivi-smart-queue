@@ -22,6 +22,10 @@ El **50/50/0** es una opción interpretable entre configuraciones equivalentes. 
 
 ## Experimento de Machine Learning
 
+La pestaña **Evaluación del modelo** muestra resultados precalculados de ocho modelos y dos referencias sobre la misma evaluación temporal de 363 solicitudes y 21 ventas. A 25 cupos, el canal identificó 6 ventas frente a 5 de Random Forest y XGBoost. Random Forest tuvo la mayor Average Precision (0.2312). El mejor método varió por capacidad. Con 21 ventas y sin fechas de cierre, los intervalos son amplios y la fotografía no permite medir ventas adicionales por cambiar el orden de atención. La cola conserva la regla operativa. [Informe ampliado](EXPERIMENTO_ML.md) · [Script reproducible](experimento_modelos.py)
+
+### Referencia histórica de la Fase 6
+
 Se comparó una regresión logística con dos referencias simples. Se usaron **1,442 solicitudes para entrenamiento y 363 para evaluación**, con 81 y 21 ventas observadas respectivamente. El corte por fecha de registro fue el **30 de octubre de 2026 a las 17:07**. Se excluyeron seis filas del entrenamiento por compartir teléfono con la evaluación.
 
 | Referencia | ROC-AUC | Average Precision | Brier Score ↓ | Precisión@25 | Lift@25 |

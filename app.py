@@ -4,13 +4,13 @@ from collections import Counter
 from datetime import datetime
 from hashlib import sha256
 from io import BytesIO
+import json
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
 from gestiones import RESULTADOS_GESTION, crear_gestion, gestiones_jornada, solicitudes_con_gestiones
-from modelo import COLUMNAS_EXPERIMENTO, MEJORA_MINIMA_AP, VARIABLES, evaluar_modelo
 from preparacion_datos import leer_csv, limpiar_gasto, limpiar_solicitudes
 from priorizacion import (
     CONFIGURACION_INICIAL,
@@ -393,93 +393,53 @@ def mostrar_analisis(principal):
     )
 
 
-@st.cache_data(show_spinner=False, max_entries=4)
-def informe_modelo(solicitudes):
-    return evaluar_modelo(solicitudes)
-
-
-def mostrar_evaluacion_modelo(solicitudes):
-    st.subheader("Ventas observadas en el histórico")
-    st.caption("Experimento retrospectivo. Las métricas corresponden al CSV cargado y son independientes de la fecha de la cola.")
-    try:
-        informe = informe_modelo(solicitudes[COLUMNAS_EXPERIMENTO])
-    except ValueError as error:
-        st.info(f"No hay datos suficientes para comparar las referencias. {error}")
-        return
-
-    k = informe["k"]
-    entrenamiento, prueba = informe["entrenamiento"], informe["evaluacion"]
-    a, b, c = st.columns(3)
-    a.metric("Registros de entrenamiento", entrenamiento["registros"], border=True)
-    b.metric("Registros de evaluación", prueba["registros"], border=True)
-    c.metric("Ventas observadas en evaluación", prueba["ventas"], border=True)
-
-    metricas = pd.DataFrame.from_dict(informe["metricas"], orient="index").rename(columns={
-        "roc_auc": "ROC-AUC",
-        "average_precision": "Average Precision (AP)",
-        "brier": "Brier Score",
-        "precision_k": f"Precision@{k}",
-        "lift_k": f"Lift@{k}",
-        "ventas_k": f"Ventas en {k}",
-    }).reset_index(names="Referencia")
-    st.markdown("**Métricas comparativas**")
-    st.dataframe(
-        metricas, hide_index=True, width="stretch",
-        column_config={
-            nombre: st.column_config.NumberColumn(format="%.4f")
-            for nombre in metricas.columns[1:-1]
-        },
-    )
-    st.caption(
-        "ROC-AUC y Average Precision resumen la capacidad de ordenar ventas observadas. "
-        f"Un Brier menor indica menos error en las estimaciones. Precision@{k} es la proporción "
-        f"de ventas entre las primeras {k} y Lift@{k} la compara con el {informe['tasa_evaluacion']:.2%} de la muestra."
-    )
-
-    canal = informe["metricas"]["Por canal"]["ventas_k"]
-    modelo = informe["metricas"]["Regresión logística"]["ventas_k"]
-    st.markdown("**Conclusión operativa**")
-    lectura = (
-        "El resultado comercial merece una validación con etiquetas fechadas."
-        if informe["supera_canal"]
-        else "La regresión quedó por debajo del criterio de adopción."
-    )
+def mostrar_evaluacion_modelo():
+    st.subheader("Ventas observadas · ocho modelos")
+    st.caption("Resultados precalculados con el CSV ficticio original. La carga de otros CSV y la fecha de simulación no cambian este informe.")
+    informe = json.loads((RAIZ / "data" / "evaluacion_ml.json").read_text(encoding="utf-8"))
+    resultados = informe["resultados"]
+    k = st.selectbox("Cupos evaluados", informe["capacidades"], index=1)
+    columnas = {
+        f"precision_{k}": "Precisión", f"recall_{k}": "Recall", f"lift_{k}": "Lift",
+        f"ventas_{k}": "Ventas observadas", "roc_auc": "ROC-AUC", "ap": "Average Precision",
+        "brier": "Brier",
+    }
+    tabla = pd.DataFrame([
+        {"Modelo": nombre, **{etiqueta: m["evaluacion"][clave]["valor"] for clave, etiqueta in columnas.items()}}
+        for nombre, m in resultados.items()
+    ])
+    tabla["Ventas observadas"] = tabla["Ventas observadas"].astype(int)
+    st.dataframe(tabla, hide_index=True, width="stretch", column_config={
+        "Precisión": st.column_config.NumberColumn(format="percent"),
+        "Recall": st.column_config.NumberColumn(format="percent"),
+        "Lift": st.column_config.NumberColumn(format="%.2f"),
+        "ROC-AUC": st.column_config.NumberColumn(format="%.4f"),
+        "Average Precision": st.column_config.NumberColumn(format="%.4f"),
+        "Brier": st.column_config.NumberColumn(format="%.5f"),
+    })
+    st.caption("Orden de referencia por precisión a 25 cupos. Un Brier menor indica menor error de probabilidad.")
     st.info(
-        f"Se conserva la cola basada en reglas. Entre las primeras {k} solicitudes, "
-        f"la regresión encontró {modelo} ventas observadas y la referencia por canal encontró {canal}. {lectura}"
+        "La cola sigue basada en reglas. A 25 cupos, el canal identificó 6 ventas registradas "
+        "y los mejores modelos identificaron 5. Los resultados variaron según la capacidad."
     )
-    with st.expander("Metodología, variables y limitaciones"):
-        st.markdown(
-            f"El corte por fecha de registro fue el **{informe['fecha_corte']}**. "
-            f"El entrenamiento conservó **{entrenamiento['ventas']} ventas** y la evaluación **{prueba['ventas']}**. "
-            f"Se retiraron **{informe['excluidos_por_telefono']}** filas del entrenamiento por compartir teléfono "
-            f"con la evaluación y **{informe['excluidos_sin_fecha_o_resultado']}** filas sin fecha o resultado."
+    with st.expander("Muestra, incertidumbre y limitaciones"):
+        st.write(
+            f"Corte temporal: {informe['fecha_corte']}. Entrenamiento: {informe['entrenamiento']['registros']:,} "
+            f"solicitudes. Evaluación: {informe['evaluacion']['registros']} solicitudes y "
+            f"{informe['evaluacion']['ventas']} ventas registradas."
         )
-        st.markdown(
-            "Las referencias usan la tasa global o la tasa por canal del entrenamiento. "
-            "La regresión logística codifica las categorías de registro. Los faltantes tienen una categoría propia "
-            "y las categorías nuevas quedan sin coeficiente. Los empates en el top se resuelven por antigüedad."
+        st.dataframe(pd.DataFrame([
+            {"Modelo": nombre, "IC 95 % de precisión": " a ".join(
+                f"{limite:.1%}" for limite in m["evaluacion"][f"precision_{k}"]["ic95"]
+            )} for nombre, m in resultados.items()
+        ]), hide_index=True, width="stretch")
+        st.write(
+            "Los intervalos exploratorios remuestrean grupos de teléfono. El CSV carece de fechas de venta "
+            "y las altas recientes pueden haber tenido menos tiempo para convertir. Identificar ventas del "
+            "histórico no demuestra ventas adicionales al cambiar el orden de atención."
         )
-        st.markdown("**Variables** · " + ", ".join(VARIABLES.values()))
-        st.markdown(
-            f"El criterio experimental exige mejorar Average Precision al menos {MEJORA_MINIMA_AP:.2f}, "
-            "encontrar más ventas en el top y mantener o reducir el error Brier frente al canal."
-        )
-        st.markdown(
-            "La etiqueta indica una venta registrada en la fotografía. Seguimiento, sin respuesta y sin contactar "
-            "pueden terminar en una venta. Las solicitudes recientes pudieron tener menos tiempo para madurar. "
-            "El CSV carece de fecha de venta, así que se desconoce cuándo estuvo disponible cada etiqueta. "
-            "La puntuación de la cola ordena la atención. Este experimento tampoco mide el efecto de contactar en las ventas o la espera."
-        )
-    with st.expander("Factores principales de la regresión"):
-        st.caption("Los coeficientes positivos elevan la estimación y los negativos la reducen. Describen asociaciones del histórico.")
-        factores = pd.DataFrame(informe["factores"]).rename(columns={
-            "variable": "Variable", "categoria": "Categoría", "coeficiente": "Coeficiente",
-        })
-        st.dataframe(
-            factores, hide_index=True, width="stretch",
-            column_config={"Coeficiente": st.column_config.NumberColumn(format="%+.3f")},
-        )
+    st.download_button("Descargar informe completo", (RAIZ / "EXPERIMENTO_ML.md").read_bytes(),
+                       "EXPERIMENTO_ML.md", mime="text/markdown", on_click="ignore")
 
 
 def mostrar_supervision(cola_base, asesores, capacidad, fecha, configuracion):
@@ -645,14 +605,14 @@ def mostrar_metodologia(configuracion):
         st.download_button(nombre, (RAIZ / fichero).read_bytes(), fichero, mime="text/markdown", on_click="ignore")
 
 
-def mostrar_informes(cola, solicitudes, calidad, configuracion):
+def mostrar_informes(cola, calidad, configuracion):
     tab_graficas, tab_modelo, tab_calibracion, tab_calidad = st.tabs(
         ["Gráficas de atención", "Evaluación del modelo", "Calibración", "Calidad de datos"]
     )
     with tab_graficas:
         mostrar_analisis(cola.loc[cola["cola"].eq("Principal")])
     with tab_modelo:
-        mostrar_evaluacion_modelo(solicitudes)
+        mostrar_evaluacion_modelo()
     with tab_calibracion:
         mostrar_metodologia(configuracion)
     with tab_calidad:
@@ -711,7 +671,7 @@ def main():
         mostrar_supervision(cola, asesores, capacidad, fecha, configuracion)
     else:
         _, calidad_gasto, _ = cargar_datos(*ARCHIVOS[1])
-        mostrar_informes(cola, solicitudes, (calidad, calidad_gasto), configuracion)
+        mostrar_informes(cola, (calidad, calidad_gasto), configuracion)
 
 
 if __name__ == "__main__":
