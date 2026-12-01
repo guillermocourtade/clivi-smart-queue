@@ -510,7 +510,7 @@ def mostrar_recomendacion(solicitud, asesor, fecha, gestiones, origen):
         b.metric("Estado", ESTADOS_VISIBLES[solicitud["estado"]])
         c.metric("Prioridad", solicitud["nivel_prioridad"])
         if solicitud["asesor"] == "Sin asignar":
-            st.caption("Solicitud compartida. La gestión quedará a tu nombre en esta sesión.")
+            st.caption("Al gestionar esta solicitud, se te asigna temporalmente en esta sesión. La asignación no se sincroniza entre usuarios.")
     with registro:
         formulario_gestion(solicitud, asesor, fecha, gestiones, origen)
 
@@ -535,9 +535,13 @@ def mostrar_asesor(cola, asesores, ids_gestionables, fecha, gestiones):
     hechas = [g for g in gestiones_jornada(gestiones, fecha) if g.asesor == asesor]
     with st.container(key="indicadores"):
         asignadas, criticas, registradas = st.columns(3)
-        asignadas.metric("Asignadas pendientes", int(principal["asesor"].eq(asesor).sum()), border=True)
-        criticas.metric("Críticas disponibles", int(principal["nivel_prioridad"].eq("Crítica").sum()), border=True)
-        registradas.metric("Mis gestiones de la jornada", len(hechas), border=True)
+        asignadas.metric("Mis pendientes", int(principal["asesor"].eq(asesor).sum()), border=True)
+        asignadas.caption("Solicitudes de la cola principal asignadas a ti y pendientes de gestionar.")
+        sin_asignar = principal["asesor"].eq("Sin asignar")
+        criticas.metric("Críticas sin asignar", int((sin_asignar & principal["nivel_prioridad"].eq("Crítica")).sum()), border=True)
+        criticas.caption("Solicitudes críticas de la cola compartida, disponibles para todo el equipo en esta sesión.")
+        registradas.metric("Mis gestiones de hoy", len(hechas), border=True)
+        registradas.caption("Solicitudes que gestionaste durante la jornada simulada.")
     st.caption("La lista incluye tu cartera y las solicitudes sin asignar de esta sesión.")
 
     gestionables = principal.loc[principal["lead_id"].isin(ids_gestionables)]

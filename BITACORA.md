@@ -224,3 +224,9 @@ Codex asistió en la implementación, la comprobación local y la documentación
 ## Integración del experimento ampliado
 
 La pestaña **Evaluación del modelo** consulta `data/evaluacion_ml.json`, una copia agregada de la ejecución aprobada. Compara ocho modelos y dos referencias a 10, 25, 50 y 100 cupos. La muestra incluye 363 solicitudes y 21 ventas registradas. A 25 cupos, el canal obtuvo 6 ventas y los mejores modelos 5. La incertidumbre y la falta de fechas de cierre limitan la interpretación y la cola conserva la regla operativa. La pestaña no entrena modelos y no requiere las bibliotecas del experimento. [Informe](EXPERIMENTO_ML.md) · [Script](experimento_modelos.py)
+
+## Claridad de los indicadores de Asesor
+
+La cartera personal y las críticas compartidas se muestran por separado. El contador de críticas exige que la solicitud siga sin asignar. Cada indicador describe su universo y la solicitud compartida aclara que la asignación solo dura en la sesión y no se sincroniza entre usuarios.
+
+Con Asesor A se verificaron 95 pendientes, 117 críticas sin asignar y cero gestiones. Tras registrar un contacto compartido, la solicitud quedó a nombre de Asesor A y los indicadores mostraron 95, 116 y 1. La solicitud gestionada sale de los pendientes de la jornada.
