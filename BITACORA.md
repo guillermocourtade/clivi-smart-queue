@@ -230,3 +230,10 @@ La pestaña **Evaluación del modelo** consulta `data/evaluacion_ml.json`, una c
 La cartera personal y las críticas compartidas se muestran por separado. El contador de críticas exige que la solicitud siga sin asignar. Cada indicador describe su universo y la solicitud compartida aclara que la asignación solo dura en la sesión y no se sincroniza entre usuarios.
 
 Con Asesor A se verificaron 95 pendientes, 117 críticas sin asignar y cero gestiones. Tras registrar un contacto compartido, la solicitud quedó a nombre de Asesor A y los indicadores mostraron 95, 116 y 1. La solicitud gestionada sale de los pendientes de la jornada.
+
+## Tarjetas e historial editable de Asesor
+
+- Cada tarjeta agrupa título, valor y descripción. Las críticas conservan el número rojo. «Contactos sin respuesta» explica que ya hubo un intento y que los casos se revisan aparte antes de volver a contactar.
+- «Mis gestiones de hoy» muestra solicitud, resultado y hora de registro UTC. Editar sustituye el resultado y conserva la hora original. Deshacer elimina la gestión del historial y reconstruye la cola, los estados, las asignaciones y los indicadores a partir del CSV y los eventos restantes. Si existe una gestión posterior para esa solicitud, se corrige primero la posterior.
+- Se evaluó el almacenamiento local del navegador. Para recuperar el historial tras recargar sería necesario sincronizar y validar los datos del navegador con Python mediante un componente. Se conserva Session State para esta versión. Las gestiones duran durante la sesión y se pierden al recargar o reiniciar. [Componentes de Streamlit](https://docs.streamlit.io/develop/concepts/custom-components/components-v2) · [Límite de Session State](https://docs.streamlit.io/develop/api-reference/caching-and-state/st.session_state)
+- La prueba automatizada registró un contacto de Asesor A, lo corrigió a «No contestó» y lo deshizo. Los contadores pasaron de 95/117/0 a 95/116/1, se mantuvieron al editar y volvieron a 95/117/0 al deshacer. La corrección conservó un único evento y su hora. El CSV conservó sus bytes.

@@ -10,7 +10,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from gestiones import RESULTADOS_GESTION, crear_gestion, gestiones_jornada, solicitudes_con_gestiones
+from gestiones import RESULTADOS_GESTION, corregir_gestion, crear_gestion, gestiones_jornada, solicitudes_con_gestiones
 from preparacion_datos import leer_csv, limpiar_gasto, limpiar_solicitudes
 from priorizacion import (
     CONFIGURACION_INICIAL,
@@ -188,6 +188,10 @@ def encabezado(fecha):
             padding: .7rem 1rem;
         }
         .st-key-indicadores [data-testid="stMetric"] { background: #FFFFFF; }
+        .st-key-indicador-pendientes, .st-key-indicador-criticas, .st-key-indicador-gestiones {
+            background: #FFFFFF;
+        }
+        .st-key-indicador-criticas [data-testid="stMetricValue"] { color: #8E312A; }
         .st-key-indicadores [data-testid="stColumn"]:nth-child(2) [data-testid="stMetricValue"] {
             color: #8E312A;
         }
@@ -529,19 +533,25 @@ def mostrar_asesor(cola, asesores, ids_gestionables, fecha, gestiones):
     confirmacion = st.session_state.pop("gestion_confirmada", None)
     if confirmacion and confirmacion.asesor == asesor:
         st.success(f"Se registró «{confirmacion.accion}» para {confirmacion.lead_id}.")
+    correccion = st.session_state.pop("gestion_corregida", None)
+    if correccion:
+        st.success(correccion)
     disponibles = cola.loc[cola["asesor"].isin([asesor, "Sin asignar"])]
     principal = disponibles.loc[disponibles["cola"].eq("Principal")]
     secundaria = disponibles.loc[disponibles["cola"].eq("Secundaria")]
     hechas = [g for g in gestiones_jornada(gestiones, fecha) if g.asesor == asesor]
     with st.container(key="indicadores"):
         asignadas, criticas, registradas = st.columns(3)
-        asignadas.metric("Mis pendientes", int(principal["asesor"].eq(asesor).sum()), border=True)
-        asignadas.caption("Solicitudes de la cola principal asignadas a ti y pendientes de gestionar.")
         sin_asignar = principal["asesor"].eq("Sin asignar")
-        criticas.metric("Críticas sin asignar", int((sin_asignar & principal["nivel_prioridad"].eq("Crítica")).sum()), border=True)
-        criticas.caption("Solicitudes críticas de la cola compartida, disponibles para todo el equipo en esta sesión.")
-        registradas.metric("Mis gestiones de hoy", len(hechas), border=True)
-        registradas.caption("Solicitudes que gestionaste durante la jornada simulada.")
+        with asignadas, st.container(key="indicador-pendientes", border=True, gap="small"):
+            st.metric("Mis pendientes", int(principal["asesor"].eq(asesor).sum()))
+            st.caption("Cartera personal.")
+        with criticas, st.container(key="indicador-criticas", border=True, gap="small"):
+            st.metric("Críticas sin asignar", int((sin_asignar & principal["nivel_prioridad"].eq("Crítica")).sum()))
+            st.caption("Compartidas por el equipo.")
+        with registradas, st.container(key="indicador-gestiones", border=True, gap="small"):
+            st.metric("Mis gestiones de hoy", len(hechas))
+            st.caption("Atendidas por mí.")
     st.caption("La lista incluye tu cartera y las solicitudes sin asignar de esta sesión.")
 
     gestionables = principal.loc[principal["lead_id"].isin(ids_gestionables)]
@@ -558,7 +568,11 @@ def mostrar_asesor(cola, asesores, ids_gestionables, fecha, gestiones):
             st.subheader("Después de esta solicitud")
             mostrar_tabla(siguientes, 225)
 
-    with st.expander(f"Sin respuesta · {len(secundaria)} por revisar"):
+    with st.expander("Contactos sin respuesta"):
+        st.caption(
+            f"{len(secundaria)} solicitudes en la cola secundaria. Ya hubo un intento de contacto y la persona no contestó. "
+            "Revisa el historial antes de intentar nuevamente. Estos casos se consultan aparte de Mis pendientes y Críticas sin asignar."
+        )
         revisar = secundaria.loc[secundaria["lead_id"].isin(ids_gestionables)]
         if not revisar.empty:
             elegido = st.selectbox(
@@ -571,14 +585,39 @@ def mostrar_asesor(cola, asesores, ids_gestionables, fecha, gestiones):
         else:
             st.caption("Sin solicitudes disponibles para revisión.")
 
-    if hechas:
-        with st.expander("Gestiones de esta jornada"):
-            st.dataframe(pd.DataFrame([
-                {"Solicitud": g.lead_id, "Resultado": g.accion,
-                 "Fecha simulada": g.fecha_operativa.strftime("%d/%m/%Y %H:%M"),
-                 "Registro UTC": g.registrada_utc.strftime("%d/%m/%Y %H:%M:%S")}
-                for g in reversed(hechas)
-            ]), hide_index=True, width="stretch")
+    mostrar_historial(hechas, gestiones)
+
+
+def mostrar_historial(hechas, gestiones):
+    with st.expander("Mis gestiones de hoy"):
+        st.caption("Historial de esta sesión. Si recargas la página, las gestiones se pierden.")
+        if not hechas:
+            st.info("Aún no has registrado gestiones en esta jornada.")
+            return
+        st.dataframe(pd.DataFrame([
+            {"Solicitud": g.lead_id, "Resultado": g.accion,
+             "Registro UTC": g.registrada_utc.strftime("%d/%m/%Y %H:%M:%S")}
+            for g in reversed(hechas)
+        ]), hide_index=True, width="stretch")
+        seleccionada = st.selectbox("Gestión a corregir", [g.lead_id for g in reversed(hechas)], index=None)
+        if seleccionada is None:
+            return
+        gestion = next(g for g in hechas if g.lead_id == seleccionada)
+        resultados = list(RESULTADOS_GESTION)
+        with st.form(f"corregir_{gestion.lead_id}_{gestion.registrada_utc.isoformat()}"):
+            accion = st.selectbox("Resultado corregido", resultados, index=resultados.index(gestion.accion))
+            guardar, deshacer = st.columns(2)
+            editar = guardar.form_submit_button("Guardar corrección", type="primary")
+            retirar = deshacer.form_submit_button("Deshacer gestión")
+            if editar or retirar:
+                try:
+                    corregir_gestion(gestiones, gestion, accion if editar else None)
+                except ValueError as error:
+                    st.warning(str(error))
+                    return
+                verbo = "Se corrigió" if editar else "Se deshizo"
+                st.session_state["gestion_corregida"] = f"{verbo} la gestión de {gestion.lead_id}."
+                st.rerun()
 
 
 def mostrar_calidad(calidad_solicitudes, calidad_gasto):

@@ -1,6 +1,6 @@
 """Registra gestiones de demostración sobre una copia de la fotografía."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -31,6 +31,21 @@ def crear_gestion(lead_id, asesor, accion, fecha, gestiones):
         if anterior.lead_id == lead_id and anterior.fecha_operativa.normalize() >= fecha.normalize():
             raise ValueError("La solicitud ya tiene una gestión en esta jornada o en una posterior.")
     return Gestion(lead_id, asesor, accion, fecha, datetime.now(timezone.utc))
+
+
+def corregir_gestion(gestiones, gestion, accion=None):
+    """Sustituye el resultado o retira la gestión sin agregar un evento nuevo."""
+    if accion is not None and accion not in RESULTADOS_GESTION:
+        raise ValueError("Selecciona un resultado válido.")
+    if gestion not in gestiones:
+        raise ValueError("Esta gestión ya no está disponible.")
+    if any(g.lead_id == gestion.lead_id and g.fecha_operativa > gestion.fecha_operativa for g in gestiones):
+        raise ValueError("La solicitud ya tiene una gestión posterior. Corrige esa gestión primero.")
+    indice = gestiones.index(gestion)
+    if accion is None:
+        del gestiones[indice]
+    else:
+        gestiones[indice] = replace(gestion, accion=accion)
 
 
 def solicitudes_con_gestiones(solicitudes, gestiones, fecha):
